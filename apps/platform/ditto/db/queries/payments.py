@@ -31,7 +31,10 @@ from sqlalchemy.exc import IntegrityError as SAIntegrityError
 # payment_verifier module keeps the entire 32xx error family in one
 # place even though the raise site lives in ditto.db. Same direction
 # the shipped PaymentVerifier already uses by importing chain.errors.
-from ditto.api_server.payment_verifier import PaymentReplayedError
+from ditto.api_server.payment_verifier import (
+    PaymentReplayedError,
+    UploadCreditRefused,
+)
 from ditto.db.errors import IntegrityError as DbIntegrityError
 from ditto.db.models import (
     Agent,
@@ -77,6 +80,15 @@ FEE_PAID = EvaluationPayment.credit_origin.is_distinct_from(
 )
 """Rows that recorded a transfer. Every fee count and total filters on this; an
 owner lookup must not, because a granted upload has an owner too."""
+
+GRANTED_CREDIT_USED = (
+    "This free upload credit was already used. Nothing was charged. Run "
+    "`ditto credits` to see where it went and if you have another."
+)
+GRANTED_CREDIT_OTHER_OWNER = (
+    "This free upload credit belongs to another coldkey. Nothing was charged. Use "
+    "a registered hotkey of the coldkey that made the original upload."
+)
 
 ReadmissionOutcome = Literal["admitted", "credited"]
 
@@ -414,10 +426,12 @@ async def consume_evaluation_credit(
     hotkey; its grant record keeps the hotkey of the original upload.
     """
     if payment.agent_id is not None or payment.credit_for_agent_id is None:
+        if is_granted_credit(payment):
+            raise UploadCreditRefused(GRANTED_CREDIT_USED)
         raise PaymentReplayedError("payment credit is no longer available")
     if is_granted_credit(payment):
         if chain_owner is None or chain_owner != payment.miner_coldkey:
-            raise PaymentReplayedError("payment credit belongs to a different owner")
+            raise UploadCreditRefused(GRANTED_CREDIT_OTHER_OWNER)
         payment.miner_hotkey = miner_hotkey
     elif payment.miner_hotkey != miner_hotkey:
         raise PaymentReplayedError("payment credit belongs to a different hotkey")

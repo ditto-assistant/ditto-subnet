@@ -9598,6 +9598,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/upload-credits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * My Upload Credits
+         * @description The free upload credits the signed-in hotkey can use, for display.
+         */
+        get: operations["my_upload_credits_api_v1_me_upload_credits_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/miner-auth/device": {
         parameters: {
             query?: never;
@@ -12980,6 +13000,29 @@ export interface paths {
          *     ``/upload/agent`` re-derives it from the actual tarball bytes.
          */
         post: operations["check_api_v1_upload_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/upload/credits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Credits
+         * @description The free upload credits of the coldkey that owns the signing hotkey.
+         *
+         *     Reading this uses nothing. A credit is used by sending its ``proof`` with an
+         *     upload, and ``/upload/agent`` reads the owner from the chain again then.
+         */
+        post: operations["upload_credits_api_v1_upload_credits_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -61325,6 +61368,11 @@ export interface components {
             hotkey: string;
             /** Name */
             name?: string | null;
+            /**
+             * Pay Without Credit
+             * @default false
+             */
+            pay_without_credit: boolean;
             /** Payment Block Hash */
             payment_block_hash?: string | null;
             /** Payment Block Number */
@@ -61503,6 +61551,81 @@ export interface components {
              * Format: date-time
              */
             submitted_at: string;
+        };
+        /**
+         * UploadCreditProof
+         * @description What the CLI sends with the upload to use the credit. Miners never see it.
+         */
+        UploadCreditProof: {
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+        };
+        /**
+         * UploadCreditView
+         * @description One free upload.
+         */
+        UploadCreditView: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /**
+             * Granted At
+             * Format: date-time
+             */
+            granted_at: string;
+            /** Original Agent Name */
+            original_agent_name: string;
+            /** Original Agent Version */
+            original_agent_version?: number | null;
+            proof?: components["schemas"]["UploadCreditProof"] | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "unspent" | "spent" | "expired";
+            /** Used By Agent Name */
+            used_by_agent_name?: string | null;
+            /** Used By Agent Version */
+            used_by_agent_version?: number | null;
+        };
+        /**
+         * UploadCreditsRequest
+         * @description Body of ``POST /upload/credits``, signed by the hotkey.
+         *
+         *     The hotkey signs
+         *     ``ditto-upload-credits-v1:{hotkey}:{signature_timestamp}:{signature_nonce}``,
+         *     so nobody can read the credits of a hotkey they do not hold.
+         */
+        UploadCreditsRequest: {
+            /** Hotkey */
+            hotkey: string;
+            /** Signature */
+            signature: string;
+            /**
+             * Signature Nonce
+             * Format: uuid4
+             */
+            signature_nonce: string;
+            /** Signature Timestamp */
+            signature_timestamp: number;
+        };
+        /**
+         * UploadCreditsResponse
+         * @description Every credit of the coldkey that owns the hotkey on chain.
+         */
+        UploadCreditsResponse: {
+            /** Credits */
+            credits: components["schemas"]["UploadCreditView"][];
+            /** Hotkey Registered */
+            hotkey_registered: boolean;
+            /** Owner Known */
+            owner_known: boolean;
         };
         /**
          * UploadPaymentProofAgent
@@ -84209,6 +84332,26 @@ export interface operations {
             };
         };
     };
+    my_upload_credits_api_v1_me_upload_credits_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCreditsResponse"];
+                };
+            };
+        };
+    };
     start_device_api_v1_miner_auth_device_post: {
         parameters: {
             query?: never;
@@ -89805,6 +89948,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UploadCheckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_credits_api_v1_upload_credits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadCreditsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadCreditsResponse"];
                 };
             };
             /** @description Validation Error */

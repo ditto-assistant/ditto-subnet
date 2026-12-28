@@ -119,3 +119,20 @@ class PaymentReplayedError(PaymentVerifierError):
       DoS-style nuisance because the agent still attributes to the
       original hotkey).
     """
+
+
+class UploadCreditRefused(PaymentReplayedError):
+    """Raised when a free upload credit cannot pay for this upload.
+
+    The message is written for the miner and is sent to them, unlike the other
+    errors here. This can happen when:
+    - The credit already paid for another upload.
+    - The coldkey that owns the credit does not own this hotkey on chain.
+    """
+
+
+class UploadCreditExpired(PaymentRecoveryExpired):
+    """Raised when a free upload credit is past its expiry date.
+
+    The message is written for the miner and is sent to them.
+    """

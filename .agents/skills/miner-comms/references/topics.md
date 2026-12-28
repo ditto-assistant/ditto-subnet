@@ -17,6 +17,28 @@ does not cover a match against C. Procedure:
 
 Same-owner is not a pass if the banned `/run` path is still served.
 
+## Free upload credit
+
+Never post a hash, block number or `--payment-*` flags for a credit, and never
+ask a miner for them. `ditto upload` finds the credit by itself. Check with
+`get_upload_credits` that the credit exists and is `unspent`, then reply:
+
+> You have a free upload credit from <agent> v<version>. Just run `ditto upload`
+> as usual: the CLI finds it and asks if you want to use it, and you pay nothing.
+> Update the CLI first (`git pull && uv sync`). `ditto credits` shows what you have
+> and when it expires.
+
+| The miner says | Answer |
+|---|---|
+| The CLI asks for TAO, or says to update | Their CLI is old. Update it, then run `ditto upload` again. Nothing was charged |
+| `ditto credits` shows none | The credit belongs to the coldkey of the original upload. Use a hotkey of that coldkey |
+| Hotkey not registered | Register any hotkey of that coldkey on SN118, then run `ditto upload` |
+| Already used | `ditto credits` names the upload it paid for |
+| Expired | Credits last 90 days. Do not promise another one |
+
+A refused upload does not use the credit. An accepted one does, and a screening or
+scoring failure of ours is retried for free.
+
 ## Ban per UUID
 
 A reject attaches to one agent UUID. An older scored version on the same

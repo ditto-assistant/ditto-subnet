@@ -1243,14 +1243,19 @@ credit covers the full fee of the new upload even when the old fee was lower.
    grant needs.
 2. Call `grant_upload_credit` with that `expectedSha256`, a `reason`, and the
    confirmation `CREDIT <agentId>`.
-3. Give the miner the returned `upload_flags`. They add them to `ditto upload`
-   and pay nothing.
+3. Tell the miner to run `ditto upload` as usual. The CLI finds the credit and
+   offers it before any payment, and `ditto credits` lists it. Do not send the
+   returned `upload_flags`: they are only for a CLI that is too old to find
+   credits and cannot be updated.
+
+An older CLI without those flags is refused with 1107 and told to update, so it
+cannot charge an owner who has a credit. A refused upload does not use the credit.
+An accepted one does, also when the agent then fails to build.
 
 The credit belongs to the owner coldkey of the original upload and expires after
 90 days. Any hotkey that coldkey owns and has registered on SN118 can use it.
 Platform reads the owner from the chain when the credit is used and refuses a
-hotkey of another owner. An upload
-can get one credit, ever: the database refuses a second one, and a grant cannot
+hotkey of another owner. An upload can get one credit, ever: the database refuses a second one, and a grant cannot
 be undone. Platform keeps an append-only record of the original upload, its
 owner and fee, the reason, who granted the credit, and whether Backroom proved
 that operator. `get_upload_credits` without an `agentId` lists every credit and

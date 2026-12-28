@@ -65,6 +65,7 @@ from ditto.miner_cli.models import (
     RegistrationQuote,
 )
 from ditto.miner_cli.preferences import AgentWalletIdentity
+from ditto.miner_cli.upload_credits import CreditOffer
 
 HOTKEY = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
 DEST = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
@@ -96,6 +97,10 @@ def _stub_payment_signer_preflight():  # type: ignore[no-untyped-def]
     """Keep orchestration tests offline unless they exercise this gate."""
     with (
         patch("ditto.miner_cli.commands.upload.preflight_payment_signer"),
+        patch(
+            "ditto.miner_cli.commands.upload.offer_upload_credit",
+            return_value=CreditOffer(),
+        ),
         patch("ditto.miner_cli.commands.upload.save_agent_name", return_value=True),
         patch("ditto.miner_cli.commands.upload.save_agent_wallet", return_value=True),
         patch(

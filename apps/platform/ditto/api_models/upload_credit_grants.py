@@ -41,7 +41,8 @@ class UploadCreditGrantView(BaseModel):
     expires_at: datetime
     #: The upload that spent the credit.
     spent_agent_id: UUID | None = None
-    #: What the miner adds to ``ditto upload`` to spend the credit.
+    #: Only for a CLI too old to find the credit by itself. A current
+    #: ``ditto upload`` needs no flags.
     upload_flags: str
 
 

@@ -20,6 +20,7 @@ from ditto.miner_cli.commands import attest as attest_cmd
 from ditto.miner_cli.commands import avatar as avatar_cmd
 from ditto.miner_cli.commands import bounty as bounty_cmd
 from ditto.miner_cli.commands import cla as cla_cmd
+from ditto.miner_cli.commands import credits as credits_cmd
 from ditto.miner_cli.commands import generator as generator_cmd
 from ditto.miner_cli.commands import link_ditto as link_ditto_cmd
 from ditto.miner_cli.commands import link_github as link_github_cmd
@@ -143,6 +144,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub_parent = _build_subcommand_parent()
     subparsers = parser.add_subparsers(dest="command", required=True)
     upload_cmd.add_subparser(subparsers, parents=[sub_parent])
+    credits_cmd.add_subparser(subparsers, parents=[sub_parent])
     readmit_cmd.add_subparser(subparsers, parents=[sub_parent])
     practice_cmd.add_subparser(subparsers, parents=[sub_parent])
     status_cmd.add_subparser(subparsers, parents=[sub_parent])

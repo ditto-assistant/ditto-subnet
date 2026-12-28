@@ -16,6 +16,7 @@ from uuid import UUID
 from asyncpg.exceptions import UniqueViolationError
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError as SAIntegrityError
+from sqlalchemy.orm import aliased
 
 from ditto.db.models import Agent, EvaluationPayment, Score, UploadCreditGrant
 from ditto.db.queries.bans import is_hotkey_banned
@@ -29,6 +30,9 @@ _ONE_GRANT_CONSTRAINTS = frozenset(
     {"upload_credit_grants_pkey", "upload_credit_grants_proof_key"}
 )
 """Both keys come from the original upload, so either one means a second grant."""
+GRANT_BLOCK_NUMBER = 1
+"""A credit has no block. The upload form needs a number, and Platform finds the
+credit by reference and index without reading it."""
 GRANT_DEST_ADDRESS = "operator-credit"
 """Stored where a payment has its receiving address. No TAO went anywhere."""
 
@@ -62,6 +66,9 @@ class UploadCreditGrantRow:
     state: GrantState
     expires_at: datetime
     spent_agent_id: UUID | None
+    agent_version: int | None
+    spent_agent_name: str | None
+    spent_agent_version: int | None
 
 
 def grant_reference(agent_id: UUID) -> str:
@@ -171,13 +178,22 @@ async def list_upload_credit_grants(
     session: AsyncSession,
     *,
     now: datetime,
-    limit: int,
+    limit: int | None,
     offset: int = 0,
     agent_id: UUID | None = None,
+    miner_coldkey: str | None = None,
 ) -> list[UploadCreditGrantRow]:
     """Grants, newest first, with what became of each credit."""
+    spent_by = aliased(Agent)
     statement = (
-        select(UploadCreditGrant, Agent.name, EvaluationPayment)
+        select(
+            UploadCreditGrant,
+            Agent.name,
+            Agent.version,
+            EvaluationPayment,
+            spent_by.name,
+            spent_by.version,
+        )
         .join(Agent, Agent.agent_id == UploadCreditGrant.original_agent_id)
         .join(
             EvaluationPayment,
@@ -186,6 +202,7 @@ async def list_upload_credit_grants(
                 EvaluationPayment.extrinsic_index == UploadCreditGrant.extrinsic_index,
             ),
         )
+        .outerjoin(spent_by, spent_by.agent_id == EvaluationPayment.agent_id)
         .order_by(
             UploadCreditGrant.granted_at.desc(), UploadCreditGrant.original_agent_id
         )
@@ -194,8 +211,17 @@ async def list_upload_credit_grants(
     )
     if agent_id is not None:
         statement = statement.where(UploadCreditGrant.original_agent_id == agent_id)
+    if miner_coldkey is not None:
+        statement = statement.where(UploadCreditGrant.miner_coldkey == miner_coldkey)
     rows = []
-    for grant, name, credit in (await session.execute(statement)).tuples():
+    for (
+        grant,
+        name,
+        version,
+        credit,
+        spent_name,
+        spent_version,
+    ) in (await session.execute(statement)).tuples():
         expires_at = credit_expires_at(credit)
         state: GrantState = "unspent"
         if credit.agent_id is not None:
@@ -209,6 +235,19 @@ async def list_upload_credit_grants(
                 state=state,
                 expires_at=expires_at,
                 spent_agent_id=credit.agent_id,
+                agent_version=version,
+                spent_agent_name=spent_name,
+                spent_agent_version=spent_version,
             )
         )
     return rows
+
+
+async def list_owner_upload_credits(
+    session: AsyncSession, *, miner_coldkey: str, now: datetime
+) -> list[UploadCreditGrantRow]:
+    """All credits of one owner: unspent first, soonest expiry at the top."""
+    rows = await list_upload_credit_grants(
+        session, now=now, limit=None, miner_coldkey=miner_coldkey
+    )
+    return sorted(rows, key=lambda row: (row.state != "unspent", row.expires_at))

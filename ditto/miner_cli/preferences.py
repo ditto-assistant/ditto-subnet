@@ -52,6 +52,10 @@ def _key(*, network: str, hotkey: str) -> str:
 # Agent upload proofs. Agent uploads scan this whole bucket for reusable
 # credits, so a proof for another lane must live in its own bucket.
 AGENT_PAYMENTS_BUCKET = "pending_upload_payments"
+# Free upload credits sent with an upload that was not confirmed yet. Read only
+# to repeat that exact upload. Any other upload asks Platform again, so a credit
+# that was already used never reads as an unspent payment.
+UPLOAD_CREDITS_BUCKET = "pending_upload_credits"
 GENERATOR_PAYMENTS_BUCKET = "pending_generator_payments"
 # ``ditto readmit`` ledger (SN-485): one record per agent for its unresolved
 # readmission payment. Never scanned by uploads: a readmission proof must not
@@ -308,11 +312,11 @@ def load_pending_payment(
 
 
 def load_pending_payments_for_hotkey(
-    *, network: str, hotkey: str
+    *, network: str, hotkey: str, bucket: str = AGENT_PAYMENTS_BUCKET
 ) -> tuple[PendingUploadPayment, ...]:
     """Discover reusable credits saved by compatible clients for one hotkey."""
     raw = _load_preferences()
-    payments = raw.get(AGENT_PAYMENTS_BUCKET)
+    payments = raw.get(bucket)
     if not isinstance(payments, dict):
         return ()
     found: list[PendingUploadPayment] = []

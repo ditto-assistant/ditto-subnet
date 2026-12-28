@@ -46,6 +46,10 @@ from ditto.api_models.upload import (
     _SIGNATURE_HEX_PATTERN,
     _SS58_PATTERN,
 )
+from ditto.api_models.upload_credits import (
+    UploadCreditsRequest,
+    UploadCreditsResponse,
+)
 from ditto.api_server.cla import (
     CLA_REQUIRED_ERROR_CODE,
     ClaConsentRequired,
@@ -73,11 +77,14 @@ from ditto.api_server.fingerprint import (
     compute_prompt_fingerprint,
 )
 from ditto.api_server.first_seen_authority import compute_agent_tree_sha256
+from ditto.api_server.no_store import no_store
 from ditto.api_server.payment_verifier import (
     PaymentProof,
     PaymentRecoveryExpired,
     PaymentReplayedError,
     PaymentVerifier,
+    UploadCreditExpired,
+    UploadCreditRefused,
 )
 from ditto.api_server.source_inspect import (
     SourceInspectError,
@@ -85,6 +92,12 @@ from ditto.api_server.source_inspect import (
 )
 from ditto.api_server.storage import S3StorageClient
 from ditto.api_server.structural_fingerprint import compute_structural_fingerprint
+from ditto.api_server.upload_credits import (
+    CREDIT_EXISTS_MESSAGE,
+    has_unspent_credit,
+    load_upload_credits,
+    upload_credits_payload,
+)
 from ditto.api_server.upload_feedback import (
     hotkey_not_registered_message,
     submission_cooldown_message,
@@ -101,8 +114,11 @@ from ditto.db.queries.contributor_identity import lock_identity_writes
 from ditto.db.queries.first_seen_log import append_first_seen_entry
 from ditto.db.queries.name_claims import upload_name_is_reserved
 from ditto.db.queries.payments import (
+    GRANTED_CREDIT_OTHER_OWNER,
+    GRANTED_CREDIT_USED,
     consume_evaluation_credit,
     credit_expired,
+    credit_expires_at,
     credit_ttl,
     get_agent_for_payment_proof,
     get_evaluation_payment_for_proof,
@@ -165,6 +181,8 @@ ERROR_CODE_TARBALL_TOO_LARGE = 1102
 ERROR_CODE_HOTKEY_BANNED = 1103
 ERROR_CODE_IDENTICAL_SUBMISSION = 1104
 ERROR_CODE_SUBMISSION_COOLDOWN = 1105
+# 1106 is CLA_REQUIRED_ERROR_CODE (ditto.api_server.cla).
+ERROR_CODE_UPLOAD_CREDIT_AVAILABLE = 1107
 
 DEFAULT_MAX_TARBALL_SIZE_BYTES = 20 * 1024 * 1024
 
@@ -226,6 +244,13 @@ def _ensure_credit_fresh(credit: EvaluationPayment) -> None:
     """A credit expires on its own clock: 24 h, 30 days for a credit a refused
     readmission banked (SN-485), or 90 days for one an operator granted."""
     if credit_expired(credit):
+        if is_granted_credit(credit):
+            expired_at = credit_expires_at(credit)
+            raise UploadCreditExpired(
+                "This free upload credit expired on "
+                f"{expired_at:%B} {expired_at.day}, {expired_at.year}. Nothing was "
+                "charged. Run `ditto credits` to see if you have another."
+            )
         window = credit_ttl(credit)
         span = "24-hour" if window <= timedelta(hours=24) else f"{window.days}-day"
         raise PaymentRecoveryExpired(
@@ -253,7 +278,56 @@ async def _ensure_granted_credit_owner(
             status_code=503, detail="chain unavailable; retry shortly"
         ) from e
     if owner != granted_to:
-        raise PaymentReplayedError("payment credit belongs to a different owner")
+        raise UploadCreditRefused(GRANTED_CREDIT_OTHER_OWNER)
+
+
+async def _spent_proof(
+    session: AsyncSession,
+    chain: ChainClient,
+    *,
+    hotkey: str,
+    payment: EvaluationPayment | None,
+    detail: str,
+) -> Exception:
+    """The refusal for a proof that already funded another upload.
+
+    A granted credit's reference can be computed from a public agent ID, so only
+    its owner is told what became of it.
+    """
+    if payment is None or not is_granted_credit(payment):
+        return PaymentReplayedError(detail)
+    granted_to = payment.miner_coldkey
+    await _release_connection(session)
+    await _ensure_granted_credit_owner(chain, hotkey=hotkey, granted_to=granted_to)
+    return UploadCreditRefused(GRANTED_CREDIT_USED)
+
+
+async def _release_connection(session: AsyncSession) -> None:
+    """End the read transaction so no pooled connection waits on the chain."""
+    if session.in_transaction():
+        rollback_result = session.rollback()
+        if inspect.isawaitable(rollback_result):
+            await rollback_result
+
+
+async def _ensure_granted_credit_usable(
+    session: AsyncSession,
+    chain: ChainClient,
+    *,
+    hotkey: str,
+    credit: EvaluationPayment,
+) -> None:
+    """Refuse another owner first, and only then an expired credit."""
+    granted_to = credit.miner_coldkey
+    expired: Exception | None = None
+    try:
+        _ensure_credit_fresh(credit)
+    except UploadCreditExpired as error:
+        expired = error
+    await _release_connection(session)
+    await _ensure_granted_credit_owner(chain, hotkey=hotkey, granted_to=granted_to)
+    if expired is not None:
+        raise expired
 
 
 async def _readmission_lane_replay(
@@ -289,6 +363,40 @@ async def eval_pricing(request: Request, session: SessionDep) -> EvalPricingResp
     return EvalPricingResponse(
         amount_rao=settings.fee_amount_rao,
         send_address=settings.payment_address,
+    )
+
+
+@router.post(
+    "/credits",
+    response_model=UploadCreditsResponse,
+    dependencies=[Depends(no_store)],
+)
+async def upload_credits(
+    request: Request, body: UploadCreditsRequest, chain: ChainDep, session: SessionDep
+) -> UploadCreditsResponse:
+    """The free upload credits of the coldkey that owns the signing hotkey.
+
+    Reading this uses nothing. A credit is used by sending its ``proof`` with an
+    upload, and ``/upload/agent`` reads the owner from the chain again then.
+    """
+    if not _signature_is_fresh(
+        body.signature_timestamp, body.signature_nonce
+    ) or not _verify_signature(
+        body.hotkey,
+        upload_credits_payload(
+            hotkey=body.hotkey,
+            signature_timestamp=body.signature_timestamp,
+            signature_nonce=body.signature_nonce,
+        ),
+        body.signature,
+    ):
+        raise HTTPException(400, "signature did not verify against the hotkey")
+    return await load_upload_credits(
+        session,
+        chain,
+        hotkey=body.hotkey,
+        netuid=request.app.state.config.chain.netuid,
+        with_proof=True,
     )
 
 
@@ -432,6 +540,26 @@ async def check(
                 "Please try again after updating."
             )
 
+    # 6. Never quote a payment to an owner who has a free upload credit, unless
+    # the miner chose to pay. A current CLI has already offered the credit; one
+    # that predates credits stops here before it can send TAO. Only the hotkey's
+    # holder is told, and the owner is the finalized one, as in the lookup.
+    if (
+        signature_valid
+        and owner_coldkey is not None
+        and not banned
+        and duplicate is None
+        and body.payment_block_hash is None
+        and not body.pay_without_credit
+    ):
+        await _release_connection(session)
+        credit_exists = await has_unspent_credit(session, chain, hotkey=body.hotkey)
+    else:
+        credit_exists = False
+    if credit_exists:
+        codes.append(ERROR_CODE_UPLOAD_CREDIT_AVAILABLE)
+        messages.append(CREDIT_EXISTS_MESSAGE)
+
     settings = await effective_submission_settings(
         session,
         default_payment_address=request.app.state.config.upload_payment_address,
@@ -479,7 +607,10 @@ async def check(
             credit.miner_coldkey
             if credit is not None
             and credit.agent_id is None
-            and (credit.miner_hotkey == body.hotkey or is_granted_credit(credit))
+            # A granted credit needs its owner to be the chain owner, so it adds
+            # nothing here and must not label against anyone else.
+            and not is_granted_credit(credit)
+            and credit.miner_hotkey == body.hotkey
             and credit.miner_coldkey is not None
             else owner_coldkey
         )
@@ -540,18 +671,17 @@ async def check(
                     and existing.sha256 == body.sha256
                     and (body.name is None or existing.name == body.name)
                 ):
-                    raise PaymentReplayedError("payment proof already used")
+                    raise await _spent_proof(
+                        session,
+                        chain,
+                        hotkey=body.hotkey,
+                        payment=payment_record,
+                        detail="payment proof already used",
+                    )
                 recovery_payment_verified = True
             elif is_granted_credit(payment_record):
-                _ensure_credit_fresh(payment_record)
-                granted_to = payment_record.miner_coldkey
-                # Do not hold a pooled connection across the chain read.
-                if session.in_transaction():
-                    rollback_result = session.rollback()
-                    if inspect.isawaitable(rollback_result):
-                        await rollback_result
-                await _ensure_granted_credit_owner(
-                    chain, hotkey=body.hotkey, granted_to=granted_to
+                await _ensure_granted_credit_usable(
+                    session, chain, hotkey=body.hotkey, credit=payment_record
                 )
                 recovery_payment_verified = True
             elif payment_record.miner_hotkey != body.hotkey:
@@ -836,7 +966,17 @@ async def upload_agent(
         )
         if recovered is not None:
             return recovered
-        raise PaymentReplayedError("payment proof already used by a different upload")
+        raise await _spent_proof(
+            session,
+            chain,
+            hotkey=hotkey,
+            payment=await get_evaluation_payment_for_proof(
+                session,
+                block_hash=payment_block_hash,
+                extrinsic_index=payment_extrinsic_index,
+            ),
+            detail="payment proof already used by a different upload",
+        )
 
     # From here on, a concurrent identical request that commits first can
     # cause a refusal (consent, the proof, the admission). Every such refusal
@@ -851,10 +991,15 @@ async def upload_agent(
         extrinsic_index=payment_extrinsic_index,
     )
     if payment_record and payment_record.agent_id is not None:
-        return await _refuse_unless_exact_retry(
+        recovered = await _exact_retry_of_accepted_upload(session, retry_identity)
+        if recovered is not None:
+            return recovered
+        raise await _spent_proof(
             session,
-            PaymentReplayedError("payment proof already used by a different upload"),
-            retry_identity,
+            chain,
+            hotkey=hotkey,
+            payment=payment_record,
+            detail="payment proof already used by a different upload",
         )
     if payment_record is None and await get_generator_payment_for_proof(
         session,
@@ -873,7 +1018,14 @@ async def upload_agent(
         raise PaymentReplayedError("payment credit belongs to a different hotkey")
     if payment_record:
         try:
-            _ensure_credit_fresh(payment_record)
+            if granted_credit:
+                await _ensure_granted_credit_usable(
+                    session, chain, hotkey=hotkey, credit=payment_record
+                )
+                # The chain read ended the transaction; read the row again.
+                await session.refresh(payment_record)
+            else:
+                _ensure_credit_fresh(payment_record)
         except PaymentRecoveryExpired as exc:
             return await _refuse_unless_exact_retry(session, exc, retry_identity)
     cla = await evaluate_cla_gate(session, netuid=netuid, hotkey=hotkey)
@@ -1375,6 +1527,13 @@ async def _exact_retry_of_accepted_upload(
     return recovered
 
 
+def _signature_is_fresh(timestamp: int, nonce: uuid.UUID) -> bool:
+    return (
+        nonce.version == 4
+        and abs(time.time() - timestamp) <= UPLOAD_SIGNATURE_MAX_SKEW_SECONDS
+    )
+
+
 def _verify_upload_signature(
     hotkey: str,
     sha256: str,
@@ -1383,10 +1542,7 @@ def _verify_upload_signature(
     signature_nonce: uuid.UUID,
 ) -> bool:
     """Reject stale or future upload proofs before verifying their signature."""
-    if (
-        signature_nonce.version != 4
-        or abs(time.time() - signature_timestamp) > UPLOAD_SIGNATURE_MAX_SKEW_SECONDS
-    ):
+    if not _signature_is_fresh(signature_timestamp, signature_nonce):
         return False
     payload = (
         f"ditto-upload-v2:{hotkey}:{sha256}:{signature_timestamp}:{signature_nonce}"

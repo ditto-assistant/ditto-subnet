@@ -37,6 +37,19 @@ def build_upload_payload(
     ).encode("ascii")
 
 
+def build_upload_credits_payload(
+    *, hotkey_ss58: str, signature_timestamp: int, signature_nonce: UUID
+) -> bytes:
+    """The exact bytes signed to read this owner's free upload credits.
+
+    A separate domain from uploads: this signature can read credits and nothing
+    else. Platform's ``upload_credits_payload`` verifies the same bytes.
+    """
+    return (
+        f"ditto-upload-credits-v1:{hotkey_ss58}:{signature_timestamp}:{signature_nonce}"
+    ).encode("ascii")
+
+
 READMISSION_SIGNATURE_DOMAIN = "ditto-readmit-v1"
 READMISSION_OPERATIONS = ("check", "reserve", "commit")
 
