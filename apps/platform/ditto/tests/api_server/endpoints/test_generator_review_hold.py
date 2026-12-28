@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -190,8 +191,9 @@ async def test_a_held_generator_is_not_paid_and_fills_no_dueling_column(
     _patch_panel(monkeypatch, [await _seed_agent(session_maker, r) for r in range(3)])
     _patch_lane(monkeypatch)
     default = UUID(await _register_default(client))
+    hotkey = bittensor.Keypair.create_from_uri("//ReviewHold").ss58_address
     miner = await _seed_generator(
-        session_maker, hotkey="5GenHoldB", owner="coldkey:hb", salt="hb"
+        session_maker, hotkey=hotkey, owner="coldkey:hb", salt="hb"
     )
     await _qualify_all(session_maker)
     await _advance(session_maker, 3)
