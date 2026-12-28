@@ -33,7 +33,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, func, select
 
 from ditto.db.models import GeneratorRound, GeneratorRoundAttempt, InferenceGrant
 
@@ -67,20 +67,17 @@ async def paused_round_blocker(
     )
     if in_flight is not None:
         return f"round {in_flight} is in flight"
+    # A skipped round is never scored; closing it carried its source forward.
+    measured = func.coalesce(GeneratorRound.scored_at, GeneratorRound.closed_at)
     measured_at = await session.scalar(
-        select(
-            func.max(func.coalesce(GeneratorRound.scored_at, GeneratorRound.closed_at))
-        ).where(
-            GeneratorRound.status.in_(("scored", "skipped")),
-            or_(
-                GeneratorRound.scored_at > since,
-                GeneratorRound.closed_at > since,
-            ),
+        select(func.max(measured)).where(
+            GeneratorRound.status.in_(("scored", "skipped")), measured > since
         )
     )
     if measured_at is not None:
         due = measured_at + timedelta(days=days)
-        return f"the last round was measured {measured_at:%Y-%m-%d %H:%M} UTC; " + (
+        return (
+            f"the last round was measured {measured_at:%Y-%m-%d %H:%M} UTC; "
             f"the next is due {due:%Y-%m-%d %H:%M} UTC"
         )
     spent = await session.scalar(
