@@ -2259,3 +2259,47 @@ async def test_a_season_seed_digest_is_generated_once(
     assert response.status_code == 200, response.text
     assert response.json()["dataset_sha256"] == "e" * 64
     assert generator.generate.await_count == 0
+
+
+async def test_a_stale_probe_never_reseeds_a_live_idle_rotation(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unlocked probe may still say QUEUED once another poll issued the lease."""
+    import ditto.api_server.endpoints.validator as validator_ep
+    from ditto.db.models import ValidatorTicket
+
+    _counting_generator(app)
+    _season, rotating, _none, _seed = await _idle_rotation_board(
+        app, session_maker, mode="off"
+    )
+    async with session_maker() as session:
+        stale = await validator_ep.latest_retest_events_for_validator(
+            session, validator_hotkey=_VALIDATOR_HOTKEY
+        )
+    assert stale[rotating].event == "score_retest_queued"
+    first = await _poll_job(client)
+    assert first.status_code == 200, first.text
+
+    reseeded: list[UUID] = []
+
+    async def spy(_session: Any, ticket: ValidatorTicket, **_kwargs: Any) -> None:
+        reseeded.append(ticket.agent_id)
+
+    async def stale_probe(*_args: Any, **_kwargs: Any) -> Any:
+        return stale
+
+    async def no_ordinary_work(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    # The ordinary lane would resume this slot first; the race is the lease
+    # appearing after it declined.
+    monkeypatch.setattr(validator_ep, "issue_ticket", no_ordinary_work)
+    monkeypatch.setattr(validator_ep, "seed_idle_rotation", spy)
+    monkeypatch.setattr(validator_ep, "latest_retest_events_for_validator", stale_probe)
+    again = await _poll_job(client)
+    assert again.status_code == 200, again.text
+    assert again.json()["seed"] == first.json()["seed"]
+    assert reseeded == []

@@ -2607,6 +2607,29 @@ const checkCohortCeiling = (
   }
 }
 
+// Mirrors the platform's write-time check: the idle lane only has duel seeds to
+// give under season duels with season-seeded rotations.
+const checkIdleRotationDuelSeeds = (
+  settings: {
+    retest_mode: string
+    season_duel_rotation_seeds: boolean
+    idle_rotation_duel_seeds: string
+  },
+  ctx: z.RefinementCtx,
+) => {
+  if (
+    settings.idle_rotation_duel_seeds !== 'off' &&
+    !(settings.retest_mode === 'season_duel' && settings.season_duel_rotation_seeds)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['idle_rotation_duel_seeds'],
+      message:
+        'idle_rotation_duel_seeds needs retest_mode season_duel with season_duel_rotation_seeds on',
+    })
+  }
+}
+
 // A season duel holding fewer seeds than the crown gate asks for could never
 // move the crown; mirrors the platform's write-time check.
 const checkSeasonDuelSeeds = (
@@ -2749,6 +2772,7 @@ export const continualRetestSettingsWriteSchema = z
   })
   .superRefine(checkCohortCeiling)
   .superRefine(checkSeasonDuelSeeds)
+  .superRefine(checkIdleRotationDuelSeeds)
 
 export const continualRetestSettingsRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),

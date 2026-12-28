@@ -295,3 +295,30 @@ async def test_rollout_standdown_modes_are_explicit() -> None:
         )
         is None
     )
+
+
+async def test_idle_duel_seeds_need_season_seeded_rotations() -> None:
+    from typing import Any
+
+    from pydantic import ValidationError
+
+    from ditto.api_models.continual_retest_settings import (
+        AdminContinualRetestSettingsRequest,
+        ContinualRetestSettings,
+    )
+
+    seeded: dict[str, Any] = {
+        "retest_mode": "season_duel",
+        "season_duel_rotation_seeds": True,
+        "idle_rotation_duel_seeds": "on",
+    }
+    AdminContinualRetestSettingsRequest.model_validate(_payload(**seeded))
+    for missing in (
+        {"season_duel_rotation_seeds": False},
+        {"retest_mode": "continual"},
+    ):
+        body = _payload(**{**seeded, **missing})
+        with pytest.raises(ValidationError, match="idle_rotation_duel_seeds needs"):
+            AdminContinualRetestSettingsRequest.model_validate(body)
+        # A stored revision still parses, so it cannot reset the live policy.
+        ContinualRetestSettings.model_validate(body["settings"])

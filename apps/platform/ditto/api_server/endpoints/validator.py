@@ -4832,6 +4832,10 @@ async def request_job(
                 if (
                     ticket is not None
                     and ticket.bench_version == canonical_version
+                    # The probe is read before the lock, so it can still say
+                    # QUEUED for a lease another poll issued. Only a ticket
+                    # promoted by this request may change its seed.
+                    and ticket.issued_at == now
                     and (promoted := operator_probe.get(ticket.agent_id)) is not None
                     and promoted.event == EVENT_SCORE_RETEST_QUEUED
                     and promoted.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS

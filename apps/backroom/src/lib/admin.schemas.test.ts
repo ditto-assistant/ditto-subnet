@@ -3608,6 +3608,23 @@ describe('continual retest write contract', () => {
     ).toBe(true)
   })
 
+  it('refuses idle duel seeds without the season duel settings they need', () => {
+    const seeded = {
+      ...complete,
+      retest_mode: 'season_duel' as const,
+      season_duel_rotation_seeds: true,
+      idle_rotation_duel_seeds: 'on' as const,
+    }
+    expect(continualRetestSettingsWriteSchema.safeParse(seeded).success).toBe(true)
+    for (const missing of [
+      { season_duel_rotation_seeds: false },
+      { retest_mode: 'continual' as const },
+    ]) {
+      const refused = continualRetestSettingsWriteSchema.safeParse({ ...seeded, ...missing })
+      expect(refused.error?.issues[0]?.path).toEqual(['idle_rotation_duel_seeds'])
+    }
+  })
+
   it('refuses a body missing any field a revision would overwrite', () => {
     expect(continualRetestSettingsWriteSchema.parse(complete)).toEqual(complete)
 

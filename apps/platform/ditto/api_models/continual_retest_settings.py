@@ -505,6 +505,16 @@ class AdminContinualRetestSettingsRequest(BaseModel):
                 f"{MAX_MIN_DETHRONE_CONFIRMATIONS}-seed continual-retest work cap: "
                 "a challenger never holds more shared seeds than that"
             )
+        if self.settings.idle_rotation_duel_seeds != "off" and not (
+            self.settings.season_duel_rotation_seeds
+            and self.settings.retest_mode == "season_duel"
+        ):
+            # Checked on write only: a stored revision that stopped parsing
+            # would drop the whole policy, crown gate included, to defaults.
+            raise ValueError(
+                "idle_rotation_duel_seeds needs retest_mode season_duel with "
+                "season_duel_rotation_seeds on; without them it does nothing"
+            )
         if (
             self.settings.retest_mode == "season_duel"
             and self.settings.season_duel_seeds
