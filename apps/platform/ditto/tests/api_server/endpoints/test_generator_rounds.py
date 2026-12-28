@@ -64,6 +64,7 @@ from ditto.api_server.generator_rounds import (
     round_commitment,
     round_seconds_left,
     round_seed,
+    select_round_columns,
 )
 from ditto.chain.models import EpochSchedule, NeuronInfo
 from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
@@ -4092,3 +4093,50 @@ class TestPopiSinglePassGeneratorGate:
             assert await round_cost_microusd(session, row) == 723
             other = GeneratorRound(round_index=99, bench_version=row.bench_version)
             assert await round_cost_microusd(session, other) == 0
+
+
+async def test_single_pass_score_moves_no_seat_until_a_round_measures_it(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Applying single-pass scores (``round_score`` with no round index) leaves
+    the seats and the challenger queue exactly as they were."""
+    _install(app, session_maker)
+    await _apply_settings(client, validator_rounds_enabled=True, counted_columns=2)
+    ids = [
+        await _seed_generator(
+            session_maker, hotkey=f"5GenSeat{i}", owner=f"coldkey:seat{i}", salt=f"s{i}"
+        )
+        for i in range(4)
+    ]
+
+    async def set_score(submission_id: UUID, score: float, index: int | None) -> None:
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, submission_id)
+            assert row is not None
+            row.round_score, row.round_scored_index = score, index
+
+    async def seats() -> tuple[list[tuple[str, bool]], list[UUID]]:
+        async with session_maker() as session:
+            selection = await select_round_columns(
+                session, (await load_settings(session)).settings
+            )
+        return (
+            [(c["submission_id"], c["counted"]) for c in selection.columns],
+            [entry.row.submission_id for entry in selection.queue],
+        )
+
+    await set_score(ids[0], 0.4, 7)
+    await set_score(ids[1], 0.2, 7)
+    before = await seats()
+    assert [s for s, counted in before[0] if counted] == [str(ids[0]), str(ids[1])]
+    assert set(before[1]) == {ids[2], ids[3]}
+
+    await set_score(ids[2], 0.8, None)
+    await set_score(ids[3], 0.7, None)
+    assert await seats() == before
+
+    # Once a round measured it, its round score counts.
+    await set_score(ids[2], 0.8, 8)
+    assert (await seats())[0][0] == (str(ids[2]), True)

@@ -928,9 +928,18 @@ async def _effective_submission_scores(
     latest genuinely measured ``scored`` round — or ``(None, None)`` when it
     has never been validly measured — so it is never stranded at a stale
     ``0.0`` score.
+
+    A ``round_score`` with no ``round_scored_index`` came from the single-pass
+    scorer, not from a round. It never ranks a generator for a seat: until a
+    round has measured it, the generator waits in the challenger queue like any
+    other, so applying single-pass scores moves nobody's seat.
     """
     effective: dict[UUID, tuple[float | None, int | None]] = {
-        row.submission_id: (row.round_score, row.round_scored_index)
+        row.submission_id: (
+            (row.round_score, row.round_scored_index)
+            if row.round_scored_index is not None
+            else (None, None)
+        )
         for row in qualified
     }
     referenced_rounds = {
