@@ -2659,13 +2659,22 @@ def _fail_slice(row: DuelingSlicePreparation, error: str, *, now: datetime) -> N
 async def lease_battery_work(
     session: AsyncSession, *, now: datetime
 ) -> DuelingWork | None:
-    """Lease every waiting battery candidate of the oldest committed season."""
+    """Lease every waiting battery candidate of the oldest committed season.
+
+    A held generator's battery keeps waiting: it runs if the hold ends before
+    the season opens, and holds back no other season meanwhile."""
+    not_held = DuelingSeasonBattery.submission_id.not_in(
+        select(GeneratorSubmission.submission_id).where(
+            GeneratorSubmission.copy_held_at.is_not(None)
+        )
+    )
     first = await session.scalar(
         select(DuelingSeasonBattery)
         .join(DuelingSeason, DuelingSeason.id == DuelingSeasonBattery.season_id)
         .where(
             DuelingSeason.status == "committed",
             DuelingSeasonBattery.status.in_(("pending", "leased")),
+            not_held,
             (DuelingSeasonBattery.lease_expires_at.is_(None))
             | (DuelingSeasonBattery.lease_expires_at <= now),
         )
@@ -2683,6 +2692,7 @@ async def lease_battery_work(
             .where(
                 DuelingSeasonBattery.season_id == season.id,
                 DuelingSeasonBattery.status.in_(("pending", "leased")),
+                not_held,
                 (DuelingSeasonBattery.lease_expires_at.is_(None))
                 | (DuelingSeasonBattery.lease_expires_at <= now),
             )
@@ -2704,9 +2714,6 @@ async def lease_battery_work(
             _finish_battery(
                 row, ok=False, error="source is no longer available", now=now
             )
-            continue
-        if sub.copy_held_at is not None:
-            _finish_battery(row, ok=False, error="submission is held", now=now)
             continue
         row.status = "leased"
         row.lease_id = lease_id

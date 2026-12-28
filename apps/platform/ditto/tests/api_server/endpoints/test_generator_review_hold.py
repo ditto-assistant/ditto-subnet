@@ -21,7 +21,11 @@ from ditto.api_models.generator import (
     REVIEW_HOLD_NOTICE,
 )
 from ditto.api_server import popi as popi_lane
-from ditto.api_server.dueling_seasons import freeze_columns, season_candidates
+from ditto.api_server.dueling_seasons import (
+    freeze_columns,
+    lease_battery_work,
+    season_candidates,
+)
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_rounds import (
     build_round_ledger,
@@ -394,3 +398,63 @@ async def test_a_held_generator_is_not_scored_or_judged(
     assert await seen() == ([], 0, [])
     await _clear(client, miner)
     assert await seen() == ([miner], 1, [miner])
+
+
+async def test_a_held_generators_battery_waits_and_blocks_no_other_season(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    await _apply_settings(client)
+    held, other = [
+        await _seed_generator(
+            session_maker, hotkey=f"5GenHoldF{i}", owner=f"coldkey:hf{i}", salt=f"hf{i}"
+        )
+        for i in range(2)
+    ]
+    await _hold(client, held)
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        for index, submission_id in enumerate((held, other), start=1):
+            season = DuelingSeason(
+                id=UUID(int=index),
+                bench_version=16 + index,
+                season_index=index,
+                shadow=False,
+                status="committed",
+                commitment=f"{index}" * 64,
+                secret=bytes([index]) * 32,
+                committed_at=now,
+                rounds_per_season=1,
+                settings_revision=1,
+                commitment_publication="disabled",
+            )
+            session.add(season)
+            await session.flush()
+            row = await session.get(GeneratorSubmission, submission_id)
+            assert row is not None
+            session.add(
+                DuelingSeasonBattery(
+                    season_id=season.id,
+                    submission_id=submission_id,
+                    miner_hotkey=row.miner_hotkey,
+                    owner_key=row.owner_key,
+                    source_sha256=row.source_sha256,
+                    tree_sha256=row.tree_sha256,
+                    rank=0,
+                    seeds=["ab" * 32],
+                    status="pending",
+                    attempts=0,
+                )
+            )
+
+    async def leased() -> list[UUID]:
+        async with session_maker() as session, session.begin():
+            work = await lease_battery_work(session, now=now)
+            return [c.submission_id for c in work.candidates] if work else []
+
+    assert await leased() == [other]
+    assert await leased() == []
+    await _clear(client, held)
+    assert await leased() == [held]
