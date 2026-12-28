@@ -56,6 +56,8 @@ def _sub(
         next_run_at=submitted_at,
         qualified_at=qualified_at,
         round_score=round_score,
+        # A round records its index with the score; only a single pass does not.
+        round_scored_index=None if round_score is None else 1,
     )
 
 
