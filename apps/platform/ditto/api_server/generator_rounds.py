@@ -119,9 +119,13 @@ from ditto.api_server import popi as popi_lane
 from ditto.api_server.generator_challenger_queue import QueueEntry, challenger_queue
 from ditto.api_server.generator_competition import scorer_request_error
 from ditto.api_server.generator_frontier import (
+    HELD_SINGLE_PASS_KEY,
     advance_frontier_rounds,
     begin_frontier,
+    frontier_columns,
+    held_single_pass_submissions,
     live_oracle_lease,
+    lock_round_submissions,
     pending_broken_oracle_reselections,
     round_frontier_broken_reason,
 )
@@ -496,9 +500,13 @@ async def select_round_columns(
     qualified = await _qualified_generators(session)
     effective_scores = await _effective_submission_scores(session, qualified)
     in_flight = await _in_flight_submissions(session)
+    # A generator that keeps its single-pass score until a scored round settles
+    # is still being measured too. That can take a day, so unlike a running
+    # round it holds back only the generator, not its owner's others.
+    held = await held_single_pass_submissions(session)
     queue = challenger_queue(
         qualified,
-        in_flight,
+        {**held, **in_flight},
         await _probe_fingerprints(session, qualified),
         score_overrides={sid: score for sid, (score, _) in effective_scores.items()},
     )
@@ -515,7 +523,12 @@ async def select_round_columns(
             str(row.submission_id),
         ),
     )
-    fresh = [row for row in qualified if effective_scores[row.submission_id][0] is None]
+    fresh = [
+        row
+        for row in qualified
+        if effective_scores[row.submission_id][0] is None
+        and row.submission_id not in held
+    ]
     used_owners: set[str] = set()
     used_ids: set[UUID] = set()
     columns: list[dict[str, Any]] = []
@@ -559,6 +572,7 @@ async def select_round_columns(
             row
             for row in scored
             if row.submission_id not in in_flight
+            and row.submission_id not in held
             and row.owner_key not in in_flight_owners
             and row.owner_key not in waiting_owners
         ),
@@ -2468,7 +2482,10 @@ async def record_round_score(
     A column whose ``pack.status != "scored"`` (``insufficient_panel``) was not
     measured against ``min_panel`` clean panel results: it is never persisted
     as a ``0.0`` column score or verdict, and never updates
-    ``GeneratorSubmission.round_score`` / ``round_scored_index``. If no counted
+    ``GeneratorSubmission.round_score`` / ``round_scored_index``. A generator
+    that so far has only a single-pass score keeps it while the frontier oracle
+    still owes its column answers. The ledger pays from the round's own columns
+    and is not affected. If no counted
     column reached ``min_panel`` (a panel/fleet-level shortfall), the entire
     round is voided instead of finalizing with fake ``0.0`` scores.
     """
@@ -2501,6 +2518,7 @@ async def record_round_score(
         await reconcile_voided_round_scores(session, row.round_index, now=now)
         await session.flush()
         return row
+    await lock_round_submissions(session, row, (c.column_id for c in scored_columns))
     for column_score in scored_columns:
         column = frozen[column_score.column_id]
         for position, verdict in enumerate(column_score.pack.cases):
@@ -2521,17 +2539,6 @@ async def record_round_score(
                     credit=verdict.credit,
                 )
             )
-        if not column["public_default"]:
-            sub = await session.get(
-                GeneratorSubmission, UUID(column["submission_id"]), with_for_update=True
-            )
-            if sub is not None and (
-                sub.round_scored_index is None
-                or sub.round_scored_index <= row.round_index
-            ):
-                sub.round_score = column_score.pack.score
-                sub.round_scored_index = row.round_index
-                sub.updated_at = now
     row.score = payload.score.model_dump(mode="json")
     row.scorer_version = payload.scorer_version
     row.scored_at = now
@@ -2541,6 +2548,30 @@ async def record_round_score(
     # Unsolved miner-column cases become frontier candidates for the oracle
     # (generator_frontier), under the policy the round opened with.
     begin_frontier(row, await round_settings(session, row), now=now)
+    open_columns = frontier_columns(row)
+    held: list[str] = []
+    for column_score in scored_columns:
+        column = frozen[column_score.column_id]
+        if column["public_default"]:
+            continue
+        sub = await session.get(
+            GeneratorSubmission, UUID(column["submission_id"]), with_for_update=True
+        )
+        if sub is None:
+            continue
+        if sub.round_scored_index is None:
+            if sub.round_score is not None and column_score.column_id in open_columns:
+                # Its single-pass score already has the oracle's credit and this
+                # one not yet: settle_frontier replaces it once it does.
+                held.append(column["submission_id"])
+                continue
+        elif sub.round_scored_index > row.round_index:
+            continue
+        sub.round_score = column_score.pack.score
+        sub.round_scored_index = row.round_index
+        sub.updated_at = now
+    if held:
+        row.frontier = {**(row.frontier or {}), HELD_SINGLE_PASS_KEY: held}
     await session.flush()
     return row
 
