@@ -99,7 +99,7 @@ async def paused_round_blocker(
 
 
 async def round_cost_microusd(session: AsyncSession, row: GeneratorRound) -> int:
-    """Metered inference of every run leased for ``row`` so far."""
+    """Metered inference of every panel run leased for ``row`` so far."""
     return int(
         await session.scalar(
             select(
@@ -123,6 +123,7 @@ async def round_cost_microusd(session: AsyncSession, row: GeneratorRound) -> int
             )
             .where(
                 GeneratorRoundAttempt.round_index == row.round_index,
+                GeneratorRoundAttempt.kind == "panel",
                 InferenceGrant.bench_version == row.bench_version,
             )
         )

@@ -3886,6 +3886,12 @@ class TestPopiSinglePassGeneratorGate:
         assert "round 1: generating" in opened
         # Regular rounds commit the next one here; an occasional one does not.
         assert not any("round 2" in action for action in opened)
+        # Nor does a later tick while it is generating.
+        assert any(
+            "round 1 is in flight" in a for a in await _advance(session_maker, 5)
+        )
+        async with session_maker() as session:
+            assert await get_round(session, 2) is None
         await _run_and_score_round(client)
 
         async with session_maker() as session:
@@ -4093,6 +4099,10 @@ class TestPopiSinglePassGeneratorGate:
             assert await round_cost_microusd(session, row) == 723
             other = GeneratorRound(round_index=99, bench_version=row.bench_version)
             assert await round_cost_microusd(session, other) == 0
+            # The oracle's run is outside the limit.
+            attempt.kind = "oracle"
+            await session.flush()
+            assert await round_cost_microusd(session, row) == 0
 
 
 async def test_single_pass_score_moves_no_seat_until_a_round_measures_it(
