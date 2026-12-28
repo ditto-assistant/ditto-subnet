@@ -41,6 +41,7 @@ from ditto.tests.api_server.endpoints.test_generator_rounds import (
     _run_and_score_round,
     _seed_agent,
     _seed_generator,
+    round_capable_fleet,  # noqa: F401 - autouse: a validator can run the round
 )
 
 _URL = "/api/v1/admin/generator-competition/submissions"
@@ -131,7 +132,7 @@ async def test_a_held_generator_keeps_its_place_and_others_only_move_up(
     # The miner reads a neutral notice; the operator's reason is audit only.
     public = await client.get(f"/api/v1/generator/submissions/{held}")
     assert public.status_code == 200 and _REASON not in public.text
-    assert public.json()["summary"]["status_reason"] == REVIEW_HOLD_NOTICE
+    assert public.json()["submission"]["status_reason"] == REVIEW_HOLD_NOTICE
     assert "not a rejection" in REVIEW_HOLD_NOTICE and "Discord" in REVIEW_HOLD_NOTICE
     assert "copy" not in REVIEW_HOLD_NOTICE.lower()
 

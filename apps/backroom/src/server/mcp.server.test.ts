@@ -1363,7 +1363,8 @@ describe('Backroom MCP tools', () => {
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     expect(descriptions.reduce((total, value) => total + value.length, 0)).toBeLessThanOrEqual(
       // The PoPI reward decision tool brings the total to 19,520.
-      19_550,
+    // The two generator hold tools bring the descriptions to 19,633 characters.
+      19_700,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(400)
     const collectParamDescriptions = (node: unknown, out: Array<string>) => {
