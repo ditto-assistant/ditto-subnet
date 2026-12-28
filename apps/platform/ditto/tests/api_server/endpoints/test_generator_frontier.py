@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import ditto.api_server.endpoints.validator_generator_round as lane_mod
@@ -2979,6 +2979,11 @@ class TestSinglePassScoreHeldUntilSettled:
         await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
         other = index + 1 if newer else index - 1
         async with session_maker() as session, session.begin():
+            # The lane left this index void or committed; a score from such a
+            # round would not count.
+            await session.execute(
+                delete(GeneratorRound).where(GeneratorRound.round_index == other)
+            )
             assert await held_single_pass_submissions(session) == {
                 lane.submission: index
             }
