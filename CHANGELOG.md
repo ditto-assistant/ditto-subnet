@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.598.1 (2026-12-28)
+
+### Bug Fixes
+
+- **platform**: Keep a single-pass score until the round's oracle credit settles
+  ([#4062](https://github.com/ditto-assistant/ditto-subnet/pull/4062),
+  [`0503bf2`](https://github.com/ditto-assistant/ditto-subnet/commit/0503bf2c0c4a48414c6b29876786568cc738ce37))
+
+
 ## v0.598.0 (2026-12-28)
 
 ### Features
