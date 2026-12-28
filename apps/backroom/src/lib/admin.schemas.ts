@@ -2725,6 +2725,9 @@ const continualRetestSettingsBaseSchema = z.object({
   // Phase B2: season rotation re-scores run on the season's duel seeds and
   // double as duel evidence (season_duel at v16+ only; off by default).
   season_duel_rotation_seeds: z.boolean().default(false),
+  // The same duel seeds for rotation re-scores the idle-capacity lane runs
+  // while PoPI disable_dueling_seasons is on. shadow only logs.
+  idle_rotation_duel_seeds: z.enum(['off', 'shadow', 'on']).default('off'),
 })
 
 export const continualRetestSettingsSchema =
@@ -3004,6 +3007,12 @@ export const CONTINUAL_RETEST_EXTENDED_FIELDS: ReadonlyArray<ContinualRetestExte
     label: 'season-seeded rotation re-scores',
     legacyValue: () => false,
     legacyBehaviour: () => 'rotation re-scores keep their canonical seeds',
+  },
+  {
+    field: 'idle_rotation_duel_seeds',
+    label: 'duel seeds for idle-lane rotation re-scores',
+    legacyValue: () => 'off',
+    legacyBehaviour: () => 'idle-lane rotation re-scores keep their canonical seeds',
   },
 ]
 

@@ -314,6 +314,18 @@ class ContinualRetestSettings(BaseModel):
     fleet gate: the fold reads ordinary seeds and records either way.
     """
 
+    idle_rotation_duel_seeds: Literal["off", "shadow", "on"] = "off"
+    """Use the duel seeds for rotation re-scores the idle-capacity lane runs.
+
+    PoPI ``disable_dueling_seasons`` closes the priority rotation lane, but
+    seasons still open and queue their re-scores, and the idle-capacity lane
+    runs those on canonical seeds: the same runs, with no title-duel evidence.
+    ``on`` puts each one on its season duel seed when it is promoted, under
+    every condition of :attr:`season_duel_rotation_seeds` (which must be on
+    too). Queue order, run count and the fold are unchanged. ``shadow`` only
+    logs the seed each re-score would take. ``off`` is the exact rollback.
+    """
+
     rollout_standdown: Literal["off", "capable_validators", "all"] = (
         "capable_validators"
     )

@@ -27,7 +27,9 @@ quorum mean.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -67,6 +69,8 @@ if TYPE_CHECKING:
 
     from ditto.api_models.continual_retest_settings import ContinualRetestSettings
     from ditto.db.models import DuelingSeason
+
+logger = logging.getLogger(__name__)
 
 ROTATION_ANCHOR_GRACE = timedelta(minutes=20)
 """How long a season-seeded rotation re-score waits for the season's anchor.
@@ -145,6 +149,57 @@ async def defer_for_season_anchor(
     return anchor is None or anchor.anchor_block_hash is None
 
 
+@dataclass(frozen=True)
+class RotationSeedPlan:
+    """The duel seed one rotation re-score takes, and the anchor deriving it."""
+
+    seed: int
+    index: int
+    anchor_block: int
+    anchor_block_hash: str
+
+
+async def plan_rotation_seed(
+    session: AsyncSession,
+    ticket: ValidatorTicket,
+    *,
+    settings: ContinualRetestSettings,
+    protocol_version: int | None,
+) -> RotationSeedPlan | None:
+    """The duel seed ``ticket`` would run on, or ``None`` for canonical. Reads only."""
+    version = int(ticket.bench_version)
+    count = season_duel_seed_count(settings, bench_version=version)
+    if (
+        count is None
+        or not rotation_seeds_active(settings, bench_version=version)
+        or protocol_version is None
+        or protocol_version < CROWN_DUEL_PROTOCOL
+    ):
+        return None
+    anchor = await current_season_anchor(session, bench_version=version)
+    if anchor is None or anchor.anchor_block_hash is None:
+        return None
+    seeds = season_duel_seeds(
+        anchor.champion_agent_id,
+        version=version,
+        count=count,
+        block_hash=anchor.anchor_block_hash,
+        allow_fresh_seeds=True,
+    )
+    scorers = await session.scalars(
+        select(Score.validator_hotkey).where(
+            Score.agent_id == ticket.agent_id, Score.bench_version == version
+        )
+    )
+    index = rotation_seed_index(ticket.validator_hotkey, scorers.all(), count)
+    return RotationSeedPlan(
+        seed=int(seeds[index]),
+        index=index,
+        anchor_block=anchor.anchor_block,
+        anchor_block_hash=anchor.anchor_block_hash,
+    )
+
+
 async def assign_rotation_seed(
     session: AsyncSession,
     ticket: ValidatorTicket,
@@ -163,51 +218,66 @@ async def assign_rotation_seed(
     setting since turned off) is reset so the lease re-derives its canonical
     seed from the agent's pinned dataset block.
     """
-    version = int(ticket.bench_version)
-    count = season_duel_seed_count(settings, bench_version=version)
-    duel_seed: int | None = None
-    anchor = None
-    if (
-        allow_season_seed
-        and rotation_seeds_active(settings, bench_version=version)
-        and protocol_version is not None
-        and protocol_version >= CROWN_DUEL_PROTOCOL
-        and count is not None
-    ):
-        anchor = await current_season_anchor(session, bench_version=version)
-        if anchor is not None and anchor.anchor_block_hash is not None:
-            seeds = season_duel_seeds(
-                anchor.champion_agent_id,
-                version=version,
-                count=count,
-                block_hash=anchor.anchor_block_hash,
-                allow_fresh_seeds=True,
-            )
-            scorers = await session.scalars(
-                select(Score.validator_hotkey).where(
-                    Score.agent_id == ticket.agent_id, Score.bench_version == version
-                )
-            )
-            duel_seed = seeds[
-                rotation_seed_index(ticket.validator_hotkey, scorers.all(), count)
-            ]
-    if duel_seed is not None and anchor is not None:
+    plan = (
+        await plan_rotation_seed(
+            session, ticket, settings=settings, protocol_version=protocol_version
+        )
+        if allow_season_seed
+        else None
+    )
+    if plan is not None:
         if (
-            ticket.seed != duel_seed
-            or ticket.seed_block != anchor.anchor_block
-            or ticket.seed_block_hash != anchor.anchor_block_hash
+            ticket.seed != plan.seed
+            or ticket.seed_block != plan.anchor_block
+            or ticket.seed_block_hash != plan.anchor_block_hash
         ):
             ticket.dataset_sha256 = None
-        ticket.seed = duel_seed
-        ticket.seed_block = anchor.anchor_block
-        ticket.seed_block_hash = anchor.anchor_block_hash
-        return duel_seed
+        ticket.seed = plan.seed
+        ticket.seed_block = plan.anchor_block
+        ticket.seed_block_hash = plan.anchor_block_hash
+        return plan.seed
     if await season_seed_binding(session, ticket) is not None:
         ticket.seed = None
         ticket.dataset_sha256 = None
         ticket.seed_block = None
         ticket.seed_block_hash = None
     return None
+
+
+async def seed_idle_rotation(
+    session: AsyncSession,
+    ticket: ValidatorTicket,
+    *,
+    settings: ContinualRetestSettings,
+    protocol_version: int | None,
+) -> int | None:
+    """Apply ``idle_rotation_duel_seeds`` to a rotation the idle lane promoted.
+
+    Call it only for a re-score promoted on this poll: a resumed lease keeps the
+    seed its validator is already running. ``off`` and ``shadow`` never assign a
+    duel seed; they reset one left over from an earlier ``on``, so switching
+    back cannot re-run a closed season's seed.
+    """
+    mode = settings.idle_rotation_duel_seeds
+    if mode == "shadow":
+        plan = await plan_rotation_seed(
+            session, ticket, settings=settings, protocol_version=protocol_version
+        )
+        logger.info(
+            "idle rotation duel seed shadow agent=%s validator=%s version=%d "
+            "seed_index=%s",
+            ticket.agent_id,
+            ticket.validator_hotkey,
+            ticket.bench_version,
+            "canonical" if plan is None else plan.index,
+        )
+    return await assign_rotation_seed(
+        session,
+        ticket,
+        settings=settings,
+        protocol_version=protocol_version,
+        allow_season_seed=mode == "on",
+    )
 
 
 async def season_seed_binding(

@@ -1944,3 +1944,318 @@ async def test_request_job_invalidates_shared_retest_cache_after_lapsed_cleanup(
         )
         assert latest[lapsed_agent].event == EVENT_SCORE_RETEST_RELEASED
         assert latest[queued_agent].event == EVENT_SCORE_RETEST_REQUESTED
+
+
+# --- idle_rotation_duel_seeds: rotation re-scores the idle lane runs ----------
+
+_ANCHOR_HASH = "0x" + "5e" * 32
+
+
+async def _idle_rotation_board(
+    app: FastAPI,
+    maker: async_sessionmaker[AsyncSession],
+    *,
+    mode: str,
+    pin_anchor: bool = True,
+    ordinary_ready: bool = False,
+    leftover_season_seed: bool = False,
+) -> tuple[UUID, UUID, UUID | None, int]:
+    """One queued season rotation with the priority rotation lane closed.
+
+    Returns ``(season, rotation agent, ordinary agent, duel seed)``; every
+    slice a lease could need is ready.
+    """
+    from ditto.api_models.continual_retest_settings import ContinualRetestSettings
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.api_server import popi as popi_lane
+    from ditto.api_server.season_duel import season_duel_seeds
+    from ditto.db.models import ConfirmationSeedAnchor, ValidatorTicket
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED, append_audit_entry
+    from ditto.db.queries.continual_retest_settings import (
+        GLOBAL_SCOPE,
+        insert_continual_retest_settings_revision,
+    )
+    from ditto.db.queries.score_retests import DUELING_ROTATION_RETEST_BASIS
+
+    now = datetime.now(UTC)
+    _install_db(app, maker)
+    app.state.session_maker = maker
+    _install_chain(app)
+    _install_storage(app)
+    await _install_v16_inference(app, maker)
+    await _seed_activated_era(
+        maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            maker,
+            keypair=kp,
+            protocol_version=35,
+            capabilities=_v16_capabilities(now=now),
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(maker, now=now)
+    settings = ContinualRetestSettings.model_validate(
+        {
+            "retest_mode": "season_duel",
+            "season_duel_rotation_seeds": True,
+            "idle_rotation_duel_seeds": mode,
+        }
+    )
+    async with maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="shadow", disable_dueling_seasons=True
+                ),
+                reason="close the priority rotation lane",
+                actor="operator@heyditto.ai",
+                confirmation=popi_settings_confirmation("shadow"),
+            ),
+        )
+        await insert_continual_retest_settings_revision(
+            session,
+            parent_revision=0,
+            scope=GLOBAL_SCOPE,
+            settings=settings.model_dump(mode="json"),
+            checksum="d" * 64,
+            reason="idle rotation test",
+            actor="test",
+        )
+        rotating = await _seed_evaluating_v16_agent(
+            session,
+            name="rotating",
+            miner_hotkey="5RotMiner111111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=1),
+        )
+        row = await session.get(Agent, rotating)
+        assert row is not None
+        row.status = AgentStatus.SCORED
+        canonical = derive_validator_seed(_BLOCK_HASH, rotating, _VALIDATOR_HOTKEY)
+        duel_seed = int(
+            season_duel_seeds(
+                rotating,
+                version=_V16,
+                count=3,
+                block_hash=_ANCHOR_HASH,
+                allow_fresh_seeds=True,
+            )[0]
+        )
+        session.add(
+            ValidatorTicket(
+                agent_id=rotating,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                slot_id=_SLOT_ID,
+                bench_version=_V16,
+                status=TicketStatus.SCORED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=1,
+                issued_at=now - timedelta(hours=1),
+                deadline=now - timedelta(minutes=30),
+                seed=duel_seed if leftover_season_seed else canonical,
+                seed_block=200 if leftover_season_seed else 1000,
+                seed_block_hash=(_ANCHOR_HASH if leftover_season_seed else _BLOCK_HASH),
+                dataset_sha256="b" * 64,
+                dueling_season_id=uuid4(),
+                slice_sha256="c" * 64,
+            )
+        )
+        session.add(
+            Score(
+                agent_id=rotating,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_V16,
+                run_id="run-prev",
+                composite=0.75,
+                memory_mean=0.75,
+                tool_mean=0.75,
+                median_ms=100,
+                n=100,
+                seed=canonical,
+                signature="0x" + "00" * 64,
+                dueling_season_id=uuid4(),
+                generated_at=now - timedelta(minutes=45),
+            )
+        )
+        await append_audit_entry(
+            session,
+            agent_id=rotating,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_QUEUED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": DUELING_ROTATION_RETEST_BASIS,
+                "bench_version": _V16,
+                "run_id": "run-prev",
+                "dueling_season_id": str(season_id),
+                "actor": "platform:dueling-season",
+                "reason": "season open",
+            },
+            recorded_at=now - timedelta(minutes=5),
+        )
+        session.add(
+            ConfirmationSeedAnchor(
+                champion_agent_id=rotating,
+                bench_version=_V16,
+                season_key=season_id,
+                ready_block=190,
+                anchor_block=200,
+                anchor_block_hash=_ANCHOR_HASH if pin_anchor else None,
+                pinned_at=now if pin_anchor else None,
+            )
+        )
+        ready_seeds = [canonical, duel_seed]
+        ordinary = None
+        if ordinary_ready:
+            ordinary = await _seed_evaluating_v16_agent(
+                session,
+                name="new-submission",
+                miner_hotkey="5NewMiner33333333333333333333333333333333333333",
+                created_at=now - timedelta(minutes=10),
+            )
+            ready_seeds.append(
+                derive_validator_seed(_BLOCK_HASH, ordinary, _VALIDATOR_HOTKEY)
+            )
+        for seed in ready_seeds:
+            raw = f'{{"slice":"{seed}"}}'.encode()
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=seed,
+                    status="ready",
+                    slice_bytes=raw,
+                    slice_sha256=hashlib.sha256(raw).hexdigest(),
+                    attempts=1,
+                    requested_by="prewarm",
+                    created_at=now - timedelta(minutes=5),
+                    ready_at=now - timedelta(minutes=1),
+                )
+            )
+    app.state.continual_retest_settings.invalidate()
+    return season_id, rotating, ordinary, duel_seed
+
+
+async def _poll_job(client: httpx.AsyncClient) -> httpx.Response:
+    return await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_idle_rotation_takes_the_duel_seed_only_when_on(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    """The same one run either way; only ``on`` changes its seed."""
+    generator = _counting_generator(app)
+    _season, rotating, _none, duel_seed = await _idle_rotation_board(
+        app, session_maker, mode=mode
+    )
+    with caplog.at_level("INFO", logger="ditto.api_server.rotation_duel_seeds"):
+        first = await _poll_job(client)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["agent_id"] == str(rotating)
+    canonical = derive_validator_seed(_BLOCK_HASH, rotating, _VALIDATOR_HOTKEY)
+    if mode == "on":
+        assert (body["seed"], body["seed_scope"]) == (duel_seed, "season")
+        assert body["seed_anchor_agent_id"] == str(rotating)
+    else:
+        assert (body["seed"], body["seed_scope"]) == (canonical, "validator")
+        assert body["dataset_sha256"] == "b" * 64
+        assert generator.generate.await_count == 0
+    logged = "idle rotation duel seed shadow" in caplog.text
+    assert logged is (mode == "shadow")
+    # A re-poll resumes the lease on the seed it already runs.
+    again = await _poll_job(client)
+    assert again.status_code == 200, again.text
+    assert again.json()["seed"] == body["seed"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("pin_anchor", [True, False])
+async def test_a_new_submission_always_leases_before_an_idle_rotation(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    mode: str,
+    pin_anchor: bool,
+) -> None:
+    _counting_generator(app)
+    _season, _rotating, ordinary, _seed = await _idle_rotation_board(
+        app, session_maker, mode=mode, ordinary_ready=True, pin_anchor=pin_anchor
+    )
+    response = await _poll_job(client)
+    assert response.status_code == 200, response.text
+    assert response.json()["agent_id"] == str(ordinary)
+    assert response.json()["seed_scope"] == "validator"
+
+
+async def test_idle_rotation_waits_briefly_for_the_season_anchor(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from ditto.api_models.ticket_status import TicketStatus
+    from ditto.db.models import ValidatorTicket
+
+    _counting_generator(app)
+    _season, rotating, _none, _seed = await _idle_rotation_board(
+        app, session_maker, mode="on", pin_anchor=False
+    )
+    response = await _poll_job(client)
+    assert response.status_code == 204, response.text
+    async with session_maker() as session:
+        ticket = await session.get(ValidatorTicket, (rotating, _V16, _VALIDATOR_HOTKEY))
+        assert ticket is not None and ticket.status == TicketStatus.SCORED
+
+
+async def test_switching_idle_duel_seeds_off_returns_to_the_canonical_seed(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _counting_generator(app)
+    _season, rotating, _none, _seed = await _idle_rotation_board(
+        app, session_maker, mode="off", leftover_season_seed=True
+    )
+    response = await _poll_job(client)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["seed"] == derive_validator_seed(
+        _BLOCK_HASH, rotating, _VALIDATOR_HOTKEY
+    )
+    assert body["seed_scope"] == "validator"
+
+
+async def test_a_season_seed_digest_is_generated_once(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Generation holds the dispatch lock, so a known season seed skips it."""
+    import ditto.api_server.endpoints.validator as validator_ep
+
+    generator = _counting_generator(app)
+    _season, _rotating, _none, duel_seed = await _idle_rotation_board(
+        app, session_maker, mode="on"
+    )
+    validator_ep._remember_season_dataset_sha((_V16, duel_seed), "e" * 64)
+    response = await _poll_job(client)
+    assert response.status_code == 200, response.text
+    assert response.json()["dataset_sha256"] == "e" * 64
+    assert generator.generate.await_count == 0

@@ -2612,6 +2612,7 @@ describe('continual retest administration', () => {
     retest_mode: 'continual' as const,
     season_duel_seeds: 3,
     season_duel_rotation_seeds: false,
+    idle_rotation_duel_seeds: 'off',
   }
   const legacyEquivalent = {
     ...readDefaults,
@@ -2680,6 +2681,7 @@ describe('continual retest administration', () => {
     retest_mode: carried,
     season_duel_seeds: carried,
     season_duel_rotation_seeds: carried,
+    idle_rotation_duel_seeds: carried,
   })
   // The platform carries every field, so reads and writes both keep them.
   const supported = {
@@ -2712,6 +2714,7 @@ describe('continual retest administration', () => {
       retest_mode: 'continual' as const,
       season_duel_seeds: 3,
       season_duel_rotation_seeds: false,
+      idle_rotation_duel_seeds: 'off',
     }
     const enabled = {
       ...control,
