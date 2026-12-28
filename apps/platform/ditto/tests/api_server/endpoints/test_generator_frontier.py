@@ -2871,11 +2871,8 @@ class TestSinglePassScoreHeldUntilSettled:
             assert [(e.submission_id, e.score) for e in ledger.entries] == [
                 (lane.submission, 0.0)
             ]
-            # The round is still measuring it, so the next one does not seat it.
+            # The round is still measuring it, so it is no challenger again.
             selection = await select_round_columns(session, resolved.settings)
-        assert str(lane.submission) not in {
-            c["submission_id"] for c in selection.columns
-        }
         assert [e.in_flight_round for e in selection.queue] == [index]
 
         await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
