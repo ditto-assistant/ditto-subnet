@@ -1,3 +1,5 @@
+> **Retired** — Keep provisioning and bake workflows disabled. The VPC, controller federation, runtime attachment and Compute grant are retired. Keep storage, identities and collector state permissions intact. Historical instructions follow.
+
 # SN118 PR preview infrastructure
 
 This stack supplies the bounded cloud control plane for `stack` and

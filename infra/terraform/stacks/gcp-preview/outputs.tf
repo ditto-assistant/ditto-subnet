@@ -18,14 +18,6 @@ output "snapshot_bucket" {
   value = google_storage_bucket.snapshots.name
 }
 
-output "network" {
-  value = google_compute_network.preview.name
-}
-
-output "subnetwork" {
-  value = google_compute_subnetwork.preview.name
-}
-
 output "lease_ttl_hours" {
   value = var.lease_ttl_hours
 }
