@@ -3182,7 +3182,10 @@ export interface paths {
         put?: never;
         /**
          * Clear Submission Copy Hold
-         * @description Clear an active unreleased-copy hold on one generator submission.
+         * @description Clear an active hold on one generator submission, copy or review.
+         *
+         *     After a review hold it is exactly where it was: same qualification, same
+         *     place in line. The rest applies to an unreleased-copy hold.
          *
          *     Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
          *     qualification run passed in the current probe epoch, it becomes qualified
@@ -3265,6 +3268,31 @@ export interface paths {
          *     again; an in-flight qualification run is left to finish.
          */
         post: operations["rescore_submission_api_v1_admin_generator_competition_submissions__submission_id__rescore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/review-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hold Submission For Review
+         * @description Hold one active generator while an operator reviews it.
+         *
+         *     It takes no round, challenger or dueling place and earns no generator pay
+         *     until ``clear-copy-hold`` ends the review or it is rejected. Its
+         *     qualification, scores and place in line stay as they are. The miner sees
+         *     :data:`REVIEW_HOLD_NOTICE`; the operator's reason goes to the audit only.
+         */
+        post: operations["hold_submission_for_review_api_v1_admin_generator_competition_submissions__submission_id__review_hold_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -35182,6 +35210,11 @@ export interface components {
             public_default: boolean;
             /** Qualified At */
             qualified_at?: string | null;
+            /**
+             * Review Held
+             * @default false
+             */
+            review_held: boolean;
             /** Round Score */
             round_score?: number | null;
             /** Round Scored Index */
@@ -71536,6 +71569,43 @@ export interface operations {
         };
     };
     rescore_submission_api_v1_admin_generator_competition_submissions__submission_id__rescore_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGeneratorSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    hold_submission_for_review_api_v1_admin_generator_competition_submissions__submission_id__review_hold_post: {
         parameters: {
             query?: never;
             header?: {

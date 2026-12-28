@@ -540,7 +540,7 @@ async def freeze_columns(
         if battery.grading_bench_version not in accepted:
             continue
         sub = await session.get(GeneratorSubmission, battery.submission_id)
-        if sub is None or sub.status != "active":
+        if sub is None or sub.status != "active" or sub.copy_held_at is not None:
             continue
         if sub.source_sha256 != battery.source_sha256:
             continue

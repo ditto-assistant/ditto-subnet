@@ -667,6 +667,26 @@ describe('generator competition MCP tools', () => {
         expected_status: 'active', confirmation: 'REJECT GENERATOR SUBMISSION', actor: session.email,
       })
 
+      for (const [name, path, confirmation] of [
+        ['hold_generator_submission', 'review-hold', 'HOLD GENERATOR FOR REVIEW'],
+        ['clear_generator_hold', 'clear-copy-hold', 'CLEAR GENERATOR COPY HOLD'],
+      ] as const) {
+        fetchMock.mockClear()
+        const refused = await client.callTool({
+          name, arguments: { submissionId: SUBMISSION, reason: 'needs a closer look', confirmation: 'YES' },
+        })
+        expect(refused.isError).toBe(true)
+        expect(fetchMock).not.toHaveBeenCalled()
+        await client.callTool({
+          name, arguments: { submissionId: SUBMISSION, reason: 'needs a closer look', confirmation },
+        })
+        const [holdUrl, holdInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+        expect(holdUrl).toContain(`/submissions/${SUBMISSION}/${path}`)
+        expect(JSON.parse(String(holdInit.body))).toEqual({
+          expected_status: 'active', reason: 'needs a closer look', confirmation, actor: session.email,
+        })
+      }
+
       fetchMock.mockClear()
       const unphrased = await client.callTool({
         name: 'reinstate_generator_submission',

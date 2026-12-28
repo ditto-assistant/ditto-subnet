@@ -672,6 +672,8 @@ describe('Backroom MCP tools', () => {
         'list_generator_promotion_candidates',
         'get_generator_board',
         'rescore_generator_submission',
+        'hold_generator_submission',
+        'clear_generator_hold',
         'reject_generator_submission',
         'reinstate_generator_submission',
         'list_generator_rounds',
@@ -1303,7 +1305,9 @@ describe('Backroom MCP tools', () => {
     // Upload credits (one read, one guarded write) bring it to 285,764 bytes;
     // keep ~1 KB headroom.
     // Declining a PoPI reward (decide_popi_reward) brings it to 287,114 bytes.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(288_000)
+    // The two generator hold tools (hold, clear; one-line summaries, detail in
+    // tool help) add ~0.9 KB: measured 288,484 bytes; keep ~0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(289_000)
     const retiredTools = [
       'get_l2_report_canary',
       'get_l2_report_canary_preflight',

@@ -27,6 +27,8 @@ export const GENERATOR_SETTINGS_SCOPE = '*'
 export const MAX_ROUND_COLUMNS = 8
 export const PROBE_ROTATION_CONFIRMATION = 'ROTATE GENERATOR PROBE SEED'
 export const REJECT_GENERATOR_CONFIRMATION = 'REJECT GENERATOR SUBMISSION'
+export const HOLD_GENERATOR_CONFIRMATION = 'HOLD GENERATOR FOR REVIEW'
+export const CLEAR_GENERATOR_HOLD_CONFIRMATION = 'CLEAR GENERATOR COPY HOLD'
 export const REINSTATE_GENERATOR_CONFIRMATION = 'REINSTATE GENERATOR SUBMISSION'
 export const REGISTER_DEFAULT_GENERATOR_CONFIRMATION = 'REGISTER DEFAULT GENERATOR'
 export const REPUBLISH_COMMITMENT_CONFIRMATION = 'REPUBLISH GENERATOR ROUND COMMITMENT'
@@ -346,6 +348,7 @@ const submissionSummarySchema = z.object({
   round_score: z.number().nullable().optional(),
   round_scored_index: z.number().int().nullable().optional(),
   copy_held: z.boolean().optional(),
+  review_held: z.boolean().optional(),
   copy_held_at: z.string().nullable().optional(),
 })
 
@@ -630,6 +633,18 @@ export const rejectGeneratorInputSchema = z.object({
   expectedStatus: z.enum(['active', 'superseded']),
   reason: auditReasonSchema(8),
   confirmation: z.literal(REJECT_GENERATOR_CONFIRMATION),
+})
+
+export const holdGeneratorInputSchema = z.object({
+  submissionId: uuid,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(HOLD_GENERATOR_CONFIRMATION),
+})
+
+export const clearGeneratorHoldInputSchema = z.object({
+  submissionId: uuid,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(CLEAR_GENERATOR_HOLD_CONFIRMATION),
 })
 
 export const reinstateGeneratorInputSchema = z.object({

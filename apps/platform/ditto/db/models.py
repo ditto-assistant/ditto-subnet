@@ -14908,21 +14908,31 @@ class GeneratorSubmission(Base):
     miner's profile on the public generator pages. ``None`` renders a short
     submission id."""
     copy_held_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
-    """When the generator unreleased-copy check placed an operator review hold.
-    While non-null on an active submission, it is never leased, seated, or paid
-    until an operator clears or rejects it."""
+    """When a hold was placed: by the generator unreleased-copy check, or by an
+    operator for review (:attr:`review_held`). While non-null on an active
+    submission, it is never leased, seated, or paid until an operator clears or
+    rejects it."""
     copy_hold_reason: Mapped[str | None] = mapped_column(Text)
     """Miner-visible hold reason citing only the candidate's own locations."""
     copy_hold_matched_submission_id: Mapped[UUID | None] = mapped_column(
         SaUUID(as_uuid=True)
     )
-    """Top matched earlier unreleased generator submission (operator-only)."""
+    """Top matched earlier unreleased generator submission (operator-only).
+    The copy check always sets it; an operator's review hold never does."""
     copy_hold_cleared_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True)
     )
     """When an operator cleared a copy hold on this submission."""
     copy_hold_cleared_by: Mapped[str | None] = mapped_column(Text)
     """Operator actor who cleared the copy hold."""
+
+    @property
+    def review_held(self) -> bool:
+        """The hold is an operator's review, not a copy check's finding."""
+        return (
+            self.copy_held_at is not None
+            and self.copy_hold_matched_submission_id is None
+        )
 
     __table_args__ = (
         UniqueConstraint("source_sha256", name="generator_submissions_sha256_key"),

@@ -625,7 +625,9 @@ def submission_summary(
 ) -> GeneratorSubmissionSummary:
     """A submission's public summary; ``identity`` adds its public name,
     avatar and version (operator views may omit it)."""
-    copy_held = row.status == "active" and row.copy_held_at is not None
+    held = row.status == "active" and row.copy_held_at is not None
+    review_held = held and row.review_held
+    copy_held = held and not review_held
     return GeneratorSubmissionSummary(
         submission_id=row.submission_id,
         miner_hotkey=row.miner_hotkey,
@@ -639,7 +641,7 @@ def submission_summary(
         status_reason=row.status_reason,
         next_run_at=(
             row.next_run_at
-            if row.status == "active" and row.qualified_at is None and not copy_held
+            if row.status == "active" and row.qualified_at is None and not held
             else None
         ),
         submitted_at=row.submitted_at,
@@ -654,6 +656,7 @@ def submission_summary(
         version=identity.version if identity is not None else None,
         copy_held=copy_held,
         copy_held_at=row.copy_held_at if copy_held else None,
+        review_held=review_held,
     )
 
 

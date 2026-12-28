@@ -60,6 +60,8 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_generator_competition_settings',
   'rotate_generator_probe_seed',
   'rescore_generator_submission',
+  'hold_generator_submission',
+  'clear_generator_hold',
   'reject_generator_submission',
   'reinstate_generator_submission',
   'tick_generator_rounds',
