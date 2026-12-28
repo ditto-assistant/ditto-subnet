@@ -148,6 +148,12 @@ _SCAN_DEFERRED = (
 )
 
 
+HELD_SINGLE_PASS_KEY = "held_single_pass"
+"""Generators of a round that keep their single-pass ``round_score`` until its
+frontier lane settles: until then the round's score lacks the oracle's credit,
+which the single-pass score already has."""
+
+
 def _open_frontier(state: str | None = None) -> Any:
     column = GeneratorRound.frontier["state"].as_string()
     return column == state if state is not None else column != STATE_SETTLED
@@ -314,6 +320,26 @@ def begin_frontier(
         "audits": {},
     }
     return True
+
+
+def frontier_columns(row: GeneratorRound) -> set[str]:
+    """Columns with cases the round's open frontier lane may still credit."""
+    return set(_columns_of((row.frontier or {}).get("candidates") or ()))
+
+
+async def held_single_pass_submissions(session: AsyncSession) -> dict[UUID, int]:
+    """Every :data:`HELD_SINGLE_PASS_KEY` generator, with its earliest round."""
+    held: dict[UUID, int] = {}
+    for round_index, submissions in await session.execute(
+        select(
+            GeneratorRound.round_index, GeneratorRound.frontier[HELD_SINGLE_PASS_KEY]
+        )
+        .where(GeneratorRound.status == "scored", _open_frontier())
+        .order_by(GeneratorRound.round_index)
+    ):
+        for submission_id in submissions or ():
+            held.setdefault(UUID(submission_id), int(round_index))
+    return held
 
 
 def oracle_is_current(frontier: dict[str, Any] | None) -> bool:
@@ -933,6 +959,19 @@ async def settle_frontier(
             if sub is not None and sub.round_scored_index == row.round_index:
                 sub.round_score = float(after["score"])
                 sub.updated_at = now
+    held = set(frontier.get(HELD_SINGLE_PASS_KEY) or ())
+    for column in score.get("columns", []):
+        submission_id = (frozen.get(column["column_id"]) or {}).get("submission_id")
+        if submission_id not in held:
+            continue
+        sub = await session.get(
+            GeneratorSubmission, UUID(submission_id), with_for_update=True
+        )
+        # A newer round may have scored it since.
+        if sub is not None and sub.round_scored_index is None:
+            sub.round_score = float(column["pack"]["score"])
+            sub.round_scored_index = row.round_index
+            sub.updated_at = now
     row.score = score
     frontier.update(
         {
@@ -1135,6 +1174,11 @@ async def rerun_frontier_oracle(
         "attested": {},
         "audits": {},
         "prior_runs": prior_runs,
+        **(
+            {HELD_SINGLE_PASS_KEY: frontier[HELD_SINGLE_PASS_KEY]}
+            if state != STATE_SETTLED and HELD_SINGLE_PASS_KEY in frontier
+            else {}
+        ),
         **(
             {"base_columns": frontier["base_columns"]}
             if "base_columns" in frontier

@@ -432,6 +432,8 @@ The council reads `round_score`. The single-pass scorer writes it for each never
 
 A generator whose own build or pack fails gets no score. A batch is judged by the mode it opened under, so a shadow batch rejects nobody, even if you switch to `enforce` while it runs. Its failures appear in `failed_in_shadow`. After the switch each gets one more pass on a fresh seed, and only failing that one rejects it, with the reason in the submission's `status_reason`. Review `failed_in_shadow` before step 4 if you want to warn those miners first.
 
+A normal round can later measure a generator that has only a single-pass score. If the frontier oracle still owes that round's column answers, `round_score` keeps the single-pass score until the round's frontier lane settles, so it never drops only because credit is missing. The settled round score then replaces it, higher or lower. Until then the generator is not seated again. The ledger pays from the round's own columns as before.
+
 An infrastructure failure never scores a generator: it returns to the queue after `retry_backoff_seconds`, up to `single_pass_max_attempts`. Raise that setting to requeue one shown as `exhausted`.
 
 **Checks.** A recorded score is provisional until these are done, in `shadow` and in `enforce`. Only a `final` one is ever applied, including scores recorded before the checks existed.
