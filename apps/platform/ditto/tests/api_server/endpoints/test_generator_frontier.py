@@ -65,6 +65,7 @@ from ditto.api_server.generator_frontier import (
     settle_reason,
 )
 from ditto.api_server.generator_rounds import (
+    _in_flight_submissions,
     build_round_ledger,
     get_round,
     round_column_seed,
@@ -2935,7 +2936,9 @@ class TestSinglePassScoreHeldUntilSettled:
         ]
         why = {row.submission_id: row.disposition for row in report.items}
         assert why[lane.submission] == "in_flight"
-        assert why.get(sibling) != "owner_in_flight"
+        # Seats and the planner both take busy owners from here: running rounds.
+        async with session_maker() as session:
+            assert await _in_flight_submissions(session) == {}
 
     async def test_a_lower_settled_score_still_replaces_it(
         self,
@@ -2987,6 +2990,25 @@ class TestSinglePassScoreHeldUntilSettled:
             assert await held_single_pass_submissions(session) == (
                 {} if newer else {lane.submission: index}
             )
+        # While it lasts, the place for a scored generator that waits is not its.
+        best = await _seed_generator(
+            session_maker, hotkey="5GenMinerB", owner="coldkey:gb", salt="b"
+        )
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, best)
+            assert row is not None
+            row.round_score, row.round_scored_index = 0.9, other
+            await session.flush()
+            selection = await select_round_columns(
+                session,
+                (await load_settings(session)).settings.model_copy(
+                    update={"counted_columns": 1, "challenger_columns": 2}
+                ),
+            )
+            assert [c["submission_id"] for c in selection.columns] == [
+                str(best),
+                *([str(lane.submission)] if newer else []),
+            ]
         await lane.tick(now=datetime.now(UTC) + timedelta(hours=25))
         settled = (await lane.frontier(index))["column_scores"][lane.miner_column]
         assert settled > 0.3

@@ -572,6 +572,7 @@ async def select_round_columns(
             row
             for row in scored
             if row.submission_id not in in_flight
+            and row.submission_id not in held
             and row.owner_key not in in_flight_owners
             and row.owner_key not in waiting_owners
         ),
