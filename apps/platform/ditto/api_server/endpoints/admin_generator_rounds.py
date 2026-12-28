@@ -99,6 +99,7 @@ from ditto.api_server.generator_frontier import (
     rule_audit,
     settle_frontier,
 )
+from ditto.api_server.generator_paused_rounds import paused_round_blocker
 from ditto.api_server.generator_rounds import (
     FINAL_ROUND_STATUSES,
     ROUND_COMMITMENT_PUBLISHERS,
@@ -410,14 +411,16 @@ async def admin_round_preview(
             "runs the panel"
         )
     popi_settings, _ = await popi_lane.load_settings(session)
-    if popi_settings.single_pass_generator_gate:
-        blockers.append(
-            f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: "
-            "popi_settings.single_pass_generator_gate is true; legacy "
-            "multi-epoch generator rounds are paused while single-pass "
-            "Stage-1 qualification and PoBI council run"
-        )
     now = datetime.now(UTC)
+    if popi_settings.single_pass_generator_gate:
+        paused = await paused_round_blocker(session, settings, now=now)
+        if paused is not None:
+            blockers.append(
+                f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: "
+                "popi_settings.single_pass_generator_gate is true; legacy "
+                "multi-epoch generator rounds are paused while single-pass "
+                f"Stage-1 qualification and PoBI council run ({paused})"
+            )
     contract = await choose_round_bench_version(
         session,
         cases_per_column=settings.cases_per_seed,

@@ -125,6 +125,7 @@ from ditto.api_server.generator_frontier import (
     pending_broken_oracle_reselections,
     round_frontier_broken_reason,
 )
+from ditto.api_server.generator_paused_rounds import paused_round_blocker
 from ditto.api_server.generator_scorer_capability import (
     ScorerCapability,
     grading_versions,
@@ -1558,21 +1559,24 @@ async def advance_rounds(
         for note in await drop_ineligible_panel_agents(session, row, now=now):
             out.note(note)
 
-    # Match validator_generator_round.request_generator_round_job: when PoPI's
-    # single-pass generator gate is active (regardless of popi_settings.mode),
-    # validators receive 204 for legacy multi-epoch panel leases. Keep closing
-    # in-flight rounds, dropping ineligible panel agents, settling commitment
-    # publications, revealing past rounds, and advancing dueling seasons, but
-    # skip committing or opening new doomed legacy rounds.
+    # Match validator_generator_round.request_generator_round_job: PoPI's
+    # single-pass generator gate (regardless of popi_settings.mode) pauses
+    # rounds. Keep closing in-flight rounds, dropping ineligible panel agents,
+    # settling commitment publications, revealing past rounds, and advancing
+    # dueling seasons, but commit and open none, except the occasional round
+    # paused_round_interval_days allows (ditto.api_server.generator_paused_rounds).
     popi_settings, _ = await popi_lane.load_settings(session)
-    if popi_settings.single_pass_generator_gate:
+    gated = popi_settings.single_pass_generator_gate
+    blocker = await paused_round_blocker(session, settings, now=now) if gated else None
+    if gated and blocker is not None:
         out.skip_reason = SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
         opening = await get_round(session, current, for_update=True)
         if opening is not None and opening.status == "committed":
             void_round(
                 opening,
                 f"{SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
-                "generator rounds paused while single_pass_generator_gate is enabled",
+                "generator rounds paused while single_pass_generator_gate is enabled "
+                f"({blocker})",
                 now=now,
             )
             out.note(
@@ -1582,12 +1586,18 @@ async def advance_rounds(
             out.note(
                 f"round {current}: skipped commit/open "
                 f"({SINGLE_PASS_GENERATOR_GATE_SKIP_REASON}: legacy multi-epoch "
-                "rounds paused while single_pass_generator_gate is enabled)"
+                "rounds paused while single_pass_generator_gate is enabled; "
+                f"{blocker})"
             )
     else:
         # 2. Commit the next round ahead of time. It opens where the current
         # round ends and spans the current setting's epochs.
-        if await get_round(session, current + 1) is None:
+        # Under the gate only one is wanted, so none is committed behind a
+        # round still waiting to open.
+        waiting = await get_round(session, current) if gated else None
+        if await get_round(session, current + 1) is None and not (
+            waiting is not None and waiting.status == "committed"
+        ):
             session.add(
                 _commit_row(
                     current + 1,
@@ -1605,7 +1615,9 @@ async def advance_rounds(
         first_epoch = (
             clock.first_epoch if opening is None else opening.first_epoch_index
         )
-        if opening is None:
+        if opening is None and gated:
+            pass  # Paused until now: nothing was promised for this index.
+        elif opening is None:
             late = _commit_row(
                 current,
                 settings=settings,
