@@ -32929,6 +32929,16 @@ export interface components {
              */
             panel_size: number;
             /**
+             * Paused Round Interval Days
+             * @default 0
+             */
+            paused_round_interval_days: number;
+            /**
+             * Paused Round Max Cost Usd
+             * @default 10
+             */
+            paused_round_max_cost_usd: number;
+            /**
              * Prescreen Cases
              * @default 16
              */

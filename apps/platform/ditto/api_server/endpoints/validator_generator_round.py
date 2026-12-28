@@ -88,6 +88,10 @@ from ditto.api_server.generator_frontier import (
     oracle_run_cases,
     record_oracle_results,
 )
+from ditto.api_server.generator_paused_rounds import (
+    paused_round_over_cost,
+    paused_rounds_enabled,
+)
 from ditto.api_server.generator_prescreens import (
     RunOutcome,
     batch_settings,
@@ -282,13 +286,17 @@ async def request_generator_round_job(
             raise HTTPException(409, "round job nonce has already been used") from exc
         resolved = await load_settings(session)
         settings = resolved.settings
-        # Rounds stop with the competition and with PoPI's single-pass gate;
+        # Rounds stop with the competition and with PoPI's single-pass gate,
+        # unless paused_round_interval_days lets an occasional one through;
         # the single-pass lane has its own switch and runs under both.
         popi_settings, _ = await popi_lane.load_settings(session)
         rounds_open = (
             settings.mode != "off"
             and settings.validator_rounds_enabled
-            and not popi_settings.single_pass_generator_gate
+            and (
+                not popi_settings.single_pass_generator_gate
+                or paused_rounds_enabled(settings)
+            )
         )
         if not rounds_open and not single_pass_active(settings):
             return _no_work()
@@ -415,6 +423,12 @@ async def _lease_panel_job(
         # (never leased), which may void or close the round outright.
         await drop_ineligible_panel_agents(session, row, now=now)
         if row.status != "running":
+            return None
+        popi_settings, _ = await popi_lane.load_settings(session)
+        if popi_settings.single_pass_generator_gate and (
+            not paused_rounds_enabled(settings)
+            or await paused_round_over_cost(session, settings, row)
+        ):
             return None
         slot = await v._idle_retest_slot(
             session,

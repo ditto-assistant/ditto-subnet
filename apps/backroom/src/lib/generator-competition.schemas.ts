@@ -135,6 +135,11 @@ export const generatorCompetitionSettingsSchema = z.object({
   // params): no generation or panel inference, and the ledger keeps paying
   // that scored round. Ships on; a write that omits it keeps it on.
   skip_unchanged_rounds: z.boolean().default(true),
+  // While popi_settings.single_pass_generator_gate pauses rounds, one ordinary
+  // round every this many days (0, shipped: none; below window_days), leasing
+  // no further panel run past the metered cost limit.
+  paused_round_interval_days: z.number().int().min(0).max(29).default(0),
+  paused_round_max_cost_usd: z.number().gt(0).max(100).default(10),
   // At each season boundary, re-score once on the new set every paid or
   // public top-five agent with no score in the season that just closed, so
   // it does not expire unscored. season_catchup_enabled is the kill switch

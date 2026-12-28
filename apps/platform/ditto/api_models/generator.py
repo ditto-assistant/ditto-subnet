@@ -263,6 +263,19 @@ class GeneratorCompetitionSettings(BaseModel):
     column scores, and the skip keeps it inside ``window_days``. On by
     default, and a revision written before this field existed reads as on."""
 
+    paused_round_interval_days: Annotated[int, Field(ge=0, le=29)] = 0
+    """While ``popi_settings.single_pass_generator_gate`` pauses rounds, still
+    run one ordinary round once this many days have passed since the last
+    measured one (:mod:`ditto.api_server.generator_paused_rounds`), so ledger
+    scores and dueling season columns do not all lapse. Must stay below
+    ``window_days``. No effect while the gate is off. Zero, the shipped default
+    and the reading of a revision written before this field existed, runs none
+    and stops leasing one under way."""
+    paused_round_max_cost_usd: Annotated[float, Field(gt=0.0, le=100.0)] = 10.0
+    """Metered inference at which such a round leases no further panel run.
+    Runs already leased finish. A revision written before this field existed
+    reads as 10."""
+
     season_catchup_enabled: bool = True
     """At a season boundary, re-score once on the new set every paid or
     public top-five agent with no score in the season that just closed
@@ -426,6 +439,8 @@ class GeneratorCompetitionSettings(BaseModel):
             raise ValueError("reference_agent_ids must be unique")
         if self.counted_columns + self.challenger_columns > MAX_ROUND_COLUMNS:
             raise ValueError(f"a round holds at most {MAX_ROUND_COLUMNS} columns")
+        if self.paused_round_interval_days >= self.window_days:
+            raise ValueError("paused_round_interval_days must be below window_days")
         return self
 
     @property

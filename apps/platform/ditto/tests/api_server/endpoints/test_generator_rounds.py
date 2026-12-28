@@ -52,16 +52,19 @@ from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_server.dependencies import get_chain_client, get_session
 from ditto.api_server.generator_competition import load_settings
+from ditto.api_server.generator_paused_rounds import round_cost_microusd
 from ditto.api_server.generator_rounds import (
     ROUND_LEASE_CUTOFF,
     ChainPosition,
     GeneratorRoundLoop,
     advance_rounds,
+    build_round_ledger,
     get_round,
     round_column_seed,
     round_commitment,
     round_seconds_left,
     round_seed,
+    select_round_columns,
 )
 from ditto.chain.models import EpochSchedule, NeuronInfo
 from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
@@ -73,6 +76,7 @@ from ditto.db.models import (
     GeneratorRoundAttempt,
     GeneratorRoundCaseVerdict,
     GeneratorSubmission,
+    InferenceGrant,
     ProviderOutageCircuit,
     ValidatorTicket,
 )
@@ -3835,3 +3839,314 @@ class TestPopiSinglePassGeneratorGate:
             assert r1.void_reason is not None
             assert r1.void_reason.startswith(SINGLE_PASS_GENERATOR_GATE_SKIP_REASON)
             assert not r1.void_reason.startswith("infra:")
+
+    async def _gated(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        **settings: Any,
+    ) -> None:
+        """A lane that could run rounds, paused by the gate, with
+        ``paused_round_interval_days`` at 6 unless ``settings`` says otherwise."""
+        _install(app, session_maker)
+        app.state.generator_round_loop = None
+        await _apply_settings(
+            client,
+            **{
+                "validator_rounds_enabled": True,
+                "paused_round_interval_days": 6,
+                **settings,
+            },
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _qualify_all(session_maker)
+        await self._set_popi_gate(
+            session_maker, expected_version=0, enabled=True, mode="hybrid"
+        )
+
+    async def test_paused_interval_runs_one_round_and_pays_it(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        miner = await _seed_generator(
+            session_maker, hotkey="5GenPaused", owner="coldkey:paused", salt="paused"
+        )
+        await self._gated(app, client, session_maker, monkeypatch, mode="enforce")
+
+        assert "round 1: committed" in await _advance(session_maker, 3)
+        opened = await _advance(session_maker, 4)
+        assert "round 1: generating" in opened
+        # Regular rounds commit the next one here; an occasional one does not.
+        assert not any("round 2" in action for action in opened)
+        # Nor does a later tick while it is generating.
+        assert any(
+            "round 1 is in flight" in a for a in await _advance(session_maker, 5)
+        )
+        async with session_maker() as session:
+            assert await get_round(session, 2) is None
+        await _run_and_score_round(client)
+
+        async with session_maker() as session:
+            ledger = await build_round_ledger(
+                session, resolved=await load_settings(session), now=datetime.now(UTC)
+            )
+        assert [(e.submission_id, e.weight_eligible) for e in ledger.entries] == [
+            (miner, True)
+        ]
+
+        # Nothing more for six days, at any boundary.
+        for epoch in (5, 7, 8, 12):
+            await _advance(session_maker, epoch)
+        async with session_maker() as session:
+            assert len((await session.scalars(select(GeneratorRound))).all()) == 1
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        assert any("the next is due" in b for b in preview["blockers"])
+
+        # Six days on the next is due, still a day before the score lapses.
+        async with session_maker() as session, session.begin():
+            row = await get_round(session, 1, for_update=True)
+            assert row is not None and row.scored_at is not None
+            row.scored_at -= timedelta(days=6, minutes=1)
+        assert "round 4: committed" in await _advance(session_maker, 13)
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        assert not any("single_pass" in b for b in preview["blockers"])
+
+    async def test_paused_interval_back_to_zero_stops_a_running_round(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await self._gated(app, client, session_maker, monkeypatch)
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _generate_round(client)
+        assert await _lease_job(client) is not None
+
+        await _apply_settings(client, validator_rounds_enabled=True)
+        assert await _lease_job(client) is None
+        await _advance(session_maker, 8)
+        async with session_maker() as session:
+            row = await get_round(session, 1)
+            assert row is not None and row.status == "void"
+            assert await get_round(session, 3) is None
+
+    async def test_paused_round_cost_limit_stops_new_panel_runs(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.api_server.generator_paused_rounds as paused_mod
+
+        cost = 0
+
+        async def _cost(_session: AsyncSession, _row: GeneratorRound) -> int:
+            return cost
+
+        monkeypatch.setattr(paused_mod, "round_cost_microusd", _cost)
+        await self._gated(
+            app, client, session_maker, monkeypatch, paused_round_max_cost_usd=2.0
+        )
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        case_ids = await _generate_round(client)
+        cost = 1_999_999
+        job = await _lease_job(client)
+        assert job is not None
+        cost = 2_000_000
+        assert await _lease_job(client) is None
+        # The run already leased still reports.
+        await _report(client, job, case_ids)
+        # The limit belongs to rounds under the gate only.
+        await self._set_popi_gate(
+            session_maker, expected_version=1, enabled=False, mode="hybrid"
+        )
+        assert await _lease_job(client) is not None
+
+    async def test_paused_round_is_retried_once_after_spending(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await self._gated(app, client, session_maker, monkeypatch)
+
+        async def statuses() -> dict[int, str]:
+            async with session_maker() as session:
+                return {
+                    row.round_index: row.status
+                    for row in await session.scalars(select(GeneratorRound))
+                }
+
+        async def run(index: int, *, spend: bool) -> None:
+            await _advance(session_maker, 4 * index - 1)
+            await _advance(session_maker, 4 * index)
+            assert (await statuses())[index] == "generating"
+            await _generate_round(client)
+            if spend:
+                assert await _lease_job(client) is not None
+            await _advance(session_maker, 4 * index + 4)
+            assert (await statuses())[index] == "void"
+
+        # A void round that leased nothing spent nothing: it does not count.
+        await run(1, spend=False)
+        await run(3, spend=True)
+        await run(5, spend=True)
+        before = await statuses()
+        for epoch in (25, 28, 32):
+            await _advance(session_maker, epoch)
+        after = await statuses()
+        assert "committed" not in after.values()
+        assert set(after) - set(before) <= {7}
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        assert any("2 rounds ran panel agents" in b for b in preview["blockers"])
+
+    async def test_paused_interval_must_fit_the_ledger_window(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        for days, status in ((7, 422), (6, 200)):
+            current = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()
+            resp = await client.post(
+                _SETTINGS_URL,
+                headers=_ADMIN,
+                json={
+                    "expected_revision": current["effective"]["revision"],
+                    "settings": _settings(paused_round_interval_days=days),
+                    "reason": "one round every few days",
+                    "actor": "backroom:test",
+                    "confirmation": generator_settings_confirmation(
+                        _settings()["mode"]
+                    ),
+                },
+            )
+            assert resp.status_code == status, resp.text
+
+    async def test_public_queue_spreads_waits_over_the_interval(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await self._gated(app, client, session_maker, monkeypatch)
+        queue = (await client.get("/api/v1/generator/queue")).json()
+        assert queue["rounds_paused_reason"] is None
+        assert queue["estimated_rounds_per_day"] == pytest.approx(1 / 6, abs=0.01)
+        await _apply_settings(client, validator_rounds_enabled=True)
+        queue = (await client.get("/api/v1/generator/queue")).json()
+        assert queue["rounds_paused_reason"] == "single_pass_generator_gate_active"
+        assert queue["estimated_rounds_per_day"] == 0.0
+
+    async def test_round_cost_sums_only_its_own_grants(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await self._gated(app, client, session_maker, monkeypatch)
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _generate_round(client)
+        assert await _lease_job(client) is not None
+        async with session_maker() as session, session.begin():
+            row = await get_round(session, 1)
+            assert row is not None
+            assert await round_cost_microusd(session, row) == 0
+            attempt = (await session.scalars(select(GeneratorRoundAttempt))).one()
+            session.add(
+                InferenceGrant(
+                    grant_id=uuid4(),
+                    agent_id=attempt.agent_id,
+                    bench_version=row.bench_version,
+                    validator_hotkey=attempt.validator_hotkey,
+                    slot_id=attempt.slot_id,
+                    ticket_deadline=attempt.ticket_deadline,
+                    status="active",
+                    generation=1,
+                    allowed_models=["model"],
+                    request_budget=100,
+                    token_budget=1000,
+                    embedding_model="embedding",
+                    embedding_profile="profile",
+                    embedding_provider="provider",
+                    embedding_dimensions=768,
+                    embedding_request_budget=100,
+                    embedding_token_budget=1000,
+                    cost_microusd=700,
+                    embedding_cost_microusd=20,
+                    decision_cost_microusd=3,
+                    expires_at=attempt.ticket_deadline,
+                )
+            )
+            await session.flush()
+            assert await round_cost_microusd(session, row) == 723
+            other = GeneratorRound(round_index=99, bench_version=row.bench_version)
+            assert await round_cost_microusd(session, other) == 0
+            # The oracle's run is outside the limit.
+            attempt.kind = "oracle"
+            await session.flush()
+            assert await round_cost_microusd(session, row) == 0
+
+
+async def test_single_pass_score_moves_no_seat_until_a_round_measures_it(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Applying single-pass scores (``round_score`` with no round index) leaves
+    the seats and the challenger queue exactly as they were."""
+    _install(app, session_maker)
+    await _apply_settings(client, validator_rounds_enabled=True, counted_columns=2)
+    ids = [
+        await _seed_generator(
+            session_maker, hotkey=f"5GenSeat{i}", owner=f"coldkey:seat{i}", salt=f"s{i}"
+        )
+        for i in range(4)
+    ]
+
+    async def set_score(submission_id: UUID, score: float, index: int | None) -> None:
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, submission_id)
+            assert row is not None
+            row.round_score, row.round_scored_index = score, index
+
+    async def seats() -> tuple[list[tuple[str, bool]], list[UUID]]:
+        async with session_maker() as session:
+            selection = await select_round_columns(
+                session, (await load_settings(session)).settings
+            )
+        return (
+            [(c["submission_id"], c["counted"]) for c in selection.columns],
+            [entry.row.submission_id for entry in selection.queue],
+        )
+
+    await set_score(ids[0], 0.4, 7)
+    await set_score(ids[1], 0.2, 7)
+    before = await seats()
+    assert [s for s, counted in before[0] if counted] == [str(ids[0]), str(ids[1])]
+    assert set(before[1]) == {ids[2], ids[3]}
+
+    await set_score(ids[2], 0.8, None)
+    await set_score(ids[3], 0.7, None)
+    assert await seats() == before
+
+    # Once a round measured it, its round score counts.
+    await set_score(ids[2], 0.8, 8)
+    assert (await seats())[0][0] == (str(ids[2]), True)

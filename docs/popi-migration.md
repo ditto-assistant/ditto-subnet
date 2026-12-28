@@ -416,6 +416,8 @@ Once `hybrid` is stable (or immediately upon entering `enforce`), disable legacy
 
 While `single_pass_generator_gate` is `true`, rounds are paused and no generator gets a first score unless the single-pass scorer is on; see 4.3.1.
 
+Pausing every round also lets ledger scores lapse after `window_days`; an empty generator ledger hands its share to the agent track, and dueling seasons fall back to the public default generator in every column. To keep both supplied, set `paused_round_interval_days` in the generator competition settings (0, the shipped default, runs none; it must stay below `window_days`). One ordinary round then opens once that many days have passed since the last measured one, with one retry if a round that ran agents was not scored. It leases no further panel run once its metered inference reaches `paused_round_max_cost_usd` (default 10); runs already leased finish. Set the interval back to 0 to stop, including a round under way.
+
 #### Step 4.3.1 — Score waiting generators with the single-pass scorer
 
 The council reads `round_score`. The single-pass scorer writes it for each never-scored generator from one panel run, or two for a close call (`apps/platform/ditto/api_server/generator_single_pass.py`). It ships off (`single_pass_mode`, a generator competition setting) and spends inference, so turn it on only with explicit approval.

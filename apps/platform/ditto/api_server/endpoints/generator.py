@@ -79,6 +79,7 @@ from ditto.api_server.generator_identity import (
     agent_identities,
     generator_identities,
 )
+from ditto.api_server.generator_paused_rounds import paused_rounds_enabled
 from ditto.api_server.generator_rounds import (
     CHAIN_BLOCK_SECONDS,
     DEFAULT_SUBNET_TEMPO,
@@ -765,9 +766,10 @@ async def public_challenger_queue(
     # No round opens while this gate is on or the competition is off, so a wait
     # estimate would promise a seat that never comes.
     popi_settings, _ = await popi_lane.load_settings(session)
+    gated = popi_settings.single_pass_generator_gate
     rounds_paused_reason = (
         SINGLE_PASS_GENERATOR_GATE_SKIP_REASON
-        if popi_settings.single_pass_generator_gate
+        if gated and not paused_rounds_enabled(settings)
         else ("mode_off" if settings.mode == "off" else None)
     )
     selection = await select_round_columns(session, settings)
@@ -804,6 +806,11 @@ async def public_challenger_queue(
     round_duration_seconds = (
         max(1, schedule.epochs_per_round) * tempo * CHAIN_BLOCK_SECONDS
     )
+    if gated and paused_rounds_enabled(settings):
+        # Rounds are then this far apart, not back to back.
+        round_duration_seconds = max(
+            round_duration_seconds, settings.paused_round_interval_days * 86400
+        )
     round_duration_hours = round_duration_seconds / 3600.0
     estimated_rounds_per_day = (
         round(86400.0 / round_duration_seconds, 2)
