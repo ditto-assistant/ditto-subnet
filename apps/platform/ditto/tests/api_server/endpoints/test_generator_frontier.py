@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import ditto.api_server.endpoints.validator_generator_round as lane_mod
@@ -39,7 +39,7 @@ from ditto.api_models.generator_rounds import (
 )
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_models.ticket_status import TicketStatus
-from ditto.api_server.generator_competition import settings_from_row
+from ditto.api_server.generator_competition import load_settings, settings_from_row
 from ditto.api_server.generator_frontier import (
     MAX_ORACLE_ATTEMPTS,
     MIN_ORACLE_FAILED_CALLS,
@@ -52,14 +52,25 @@ from ditto.api_server.generator_frontier import (
     FrontierRejected,
     advance_frontier_rounds,
     apply_frontier,
+    audit_views,
     frontier_audit_sample,
     frontier_hold_reason,
+    held_single_pass_submissions,
     oracle_inference_refusal,
+    plan_frontier_affected_reselection,
+    rerun_frontier_oracle,
     round_frontier_broken_reason,
+    rule_audit,
     settle_frontier,
     settle_reason,
 )
-from ditto.api_server.generator_rounds import get_round, round_column_seed
+from ditto.api_server.generator_rounds import (
+    _in_flight_submissions,
+    build_round_ledger,
+    get_round,
+    round_column_seed,
+    select_round_columns,
+)
 from ditto.db.builtin_oracle import BUILTIN_ORACLE_AGENT_ID
 from ditto.db.models import (
     BUILTIN_ORACLE_HOTKEY,
@@ -2815,3 +2826,248 @@ def test_only_a_scorer_with_the_counted_oracle_is_leased_one() -> None:
     # The version without the modes it runs in is an invalid capability.
     assert not capable(**current)
     assert not oracle_capable(None)
+
+
+class TestSinglePassScoreHeldUntilSettled:
+    """A round never lowers a single-pass score only because the oracle's credit
+    is still missing; once the lane settles, the round's score stands."""
+
+    async def _scored(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        score: float | None = 0.8,
+        index: int | None = None,
+        **settings: Any,
+    ) -> tuple[_Lane, int]:
+        lane = _Lane(client, maker)
+        await lane.setup(app, monkeypatch, **settings)
+        async with maker() as session, session.begin():
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            sub.round_score, sub.round_scored_index = score, index
+        return lane, await lane.score_round()
+
+    async def _score(self, lane: _Lane) -> tuple[float | None, int | None]:
+        async with lane.maker() as session:
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            return sub.round_score, sub.round_scored_index
+
+    async def test_it_stays_until_the_credit_counts(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        assert await self._score(lane) == (0.8, None)
+        async with session_maker() as session:
+            resolved = await load_settings(session)
+            # Pay is untouched: the ledger reads the round's own column.
+            ledger = await build_round_ledger(
+                session, resolved=resolved, now=datetime.now(UTC)
+            )
+            assert [(e.submission_id, e.score) for e in ledger.entries] == [
+                (lane.submission, 0.0)
+            ]
+        # The round is still measuring it: the next one seats its owner's other
+        # generator, not this one again.
+        sibling = await _seed_generator(
+            session_maker, hotkey="5GenMinerA2", owner="coldkey:ga", salt="a2"
+        )
+        async with session_maker() as session:
+            selection = await select_round_columns(session, resolved.settings)
+        seated = [c["submission_id"] for c in selection.columns]
+        assert str(sibling) in seated and str(lane.submission) not in seated
+        assert {e.row.submission_id: e.in_flight_round for e in selection.queue} == {
+            sibling: None,
+            lane.submission: index,
+        }
+
+        await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
+        await lane.tick()
+        assert await self._score(lane) == (0.8, None)
+
+        await lane.tick(now=datetime.now(UTC) + timedelta(hours=25))
+        frontier = await lane.frontier(index)
+        settled = frontier["column_scores"][lane.miner_column]
+        assert frontier["state"] == STATE_SETTLED and settled > 0
+        assert await self._score(lane) == (settled, index)
+
+    async def test_it_holds_back_only_itself_not_its_owner(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        best = await _seed_generator(
+            session_maker, hotkey="5GenMinerB", owner="coldkey:gb", salt="b"
+        )
+        sibling = await _seed_generator(
+            session_maker, hotkey="5GenMinerA2", owner="coldkey:ga", salt="a2"
+        )
+        async with session_maker() as session, session.begin():
+            for submission_id, score in ((best, 0.9), (sibling, 0.1)):
+                sub = await session.get(GeneratorSubmission, submission_id)
+                assert sub is not None
+                sub.round_score, sub.round_scored_index = score, 0
+        async with session_maker() as session:
+            settings = (await load_settings(session)).settings.model_copy(
+                update={"counted_columns": 1, "challenger_columns": 2}
+            )
+            selection = await select_round_columns(session, settings)
+            report = await plan_frontier_affected_reselection(
+                session,
+                settings=settings,
+                now=datetime.now(UTC),
+                submission_ids=[lane.submission, sibling],
+            )
+        # The sibling takes the place kept for a scored generator that waits.
+        assert [c["submission_id"] for c in selection.columns] == [
+            str(best),
+            str(sibling),
+        ]
+        why = {row.submission_id: row.disposition for row in report.items}
+        assert why[lane.submission] == "in_flight"
+        # Seats and the planner both take busy owners from here: running rounds.
+        async with session_maker() as session:
+            assert await _in_flight_submissions(session) == {}
+
+    async def test_a_lower_settled_score_still_replaces_it(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
+        async with session_maker() as session, session.begin():
+            row = await get_round(session, index, for_update=True)
+            assert row is not None
+            (audit,) = audit_views(row)
+            rule_audit(
+                row,
+                column_id=lane.miner_column,
+                valid=False,
+                invalid_case_ids=[audit.sample[0]],
+                reason="the case has no answer in the notes",
+                actor="backroom:test",
+                now=datetime.now(UTC),
+            )
+        await lane.tick()
+        # Nothing was credited, and that is now a finding, not a missing answer.
+        assert await self._score(lane) == (0.0, index)
+
+    @pytest.mark.parametrize("newer", [False, True])
+    async def test_settling_never_replaces_a_newer_rounds_score(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        newer: bool,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        await lane.report_oracle(await lane.lease_oracle(), set(lane.candidates))
+        other = index + 1 if newer else index - 1
+        async with session_maker() as session, session.begin():
+            # The lane left this index void or committed; a score from such a
+            # round would not count.
+            await session.execute(
+                delete(GeneratorRound).where(GeneratorRound.round_index == other)
+            )
+            assert await held_single_pass_submissions(session) == {
+                lane.submission: index
+            }
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            sub.round_score, sub.round_scored_index = 0.3, other
+            await session.flush()
+            # An older round's late score does not end the hold; a newer one's does.
+            assert await held_single_pass_submissions(session) == (
+                {} if newer else {lane.submission: index}
+            )
+        # While it lasts, the place for a scored generator that waits is not its.
+        best = await _seed_generator(
+            session_maker, hotkey="5GenMinerB", owner="coldkey:gb", salt="b"
+        )
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, best)
+            assert row is not None
+            row.round_score, row.round_scored_index = 0.9, other
+            await session.flush()
+            selection = await select_round_columns(
+                session,
+                (await load_settings(session)).settings.model_copy(
+                    update={"counted_columns": 1, "challenger_columns": 2}
+                ),
+            )
+            assert [c["submission_id"] for c in selection.columns] == [
+                str(best),
+                *([str(lane.submission)] if newer else []),
+            ]
+        await lane.tick(now=datetime.now(UTC) + timedelta(hours=25))
+        settled = (await lane.frontier(index))["column_scores"][lane.miner_column]
+        assert settled > 0.3
+        assert await self._score(lane) == ((0.3, other) if newer else (settled, index))
+
+    async def test_a_rerun_of_a_held_lane_keeps_the_score(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane, index = await self._scored(app, client, session_maker, monkeypatch)
+        late = datetime.now(UTC) + timedelta(hours=13)
+        await lane.tick(now=late)
+        assert await self._score(lane) == (0.8, None)
+        async with session_maker() as session, session.begin():
+            row = await get_round(session, index, for_update=True)
+            assert row is not None
+            await rerun_frontier_oracle(
+                session,
+                row,
+                settings=(await load_settings(session)).settings,
+                reason="the oracle timed out",
+                actor="backroom:test",
+                now=late,
+            )
+            assert await held_single_pass_submissions(session) == {
+                lane.submission: index
+            }
+        assert await self._score(lane) == (0.8, None)
+
+    @pytest.mark.parametrize(
+        ("score", "index", "settings"),
+        [(None, None, {}), (0.8, 0, {}), (0.8, None, {"frontier_oracle": "off"})],
+        ids=["never-scored", "scored-by-a-round", "no-credit-to-wait-for"],
+    )
+    async def test_every_other_score_is_replaced_at_once(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        score: float | None,
+        index: int | None,
+        settings: dict[str, Any],
+    ) -> None:
+        lane, scored = await self._scored(
+            app,
+            client,
+            session_maker,
+            monkeypatch,
+            score=score,
+            index=index,
+            **settings,
+        )
+        assert await self._score(lane) == (0.0, scored)
