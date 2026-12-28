@@ -325,8 +325,9 @@ They are also on the **submissions** tab after you
   not build or your agent fails, the credit is not given back.
 - One credit pays for one upload, not for a readmission or a generator.
 
-An older CLI cannot find credits. It stops before paying and tells you to update
-(`git pull && uv sync`, or use the `uvx` command, which gets the newest version).
+An older CLI cannot find credits. It stops before paying and tells you to update:
+run `git pull && uv sync` in your `ditto-subnet` folder. The `uvx` command always
+gets the newest version.
 
 ### Payment recovery
 

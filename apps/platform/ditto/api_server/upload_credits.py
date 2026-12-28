@@ -31,8 +31,9 @@ if TYPE_CHECKING:
 
 CREDIT_EXISTS_MESSAGE = (
     "You have a free upload credit, so no payment was asked for. Update the Ditto "
-    "CLI and run `ditto upload` again: it finds the credit and uses it. To pay "
-    "instead and keep the credit, update and add --no-credit."
+    "CLI: in your ditto-subnet folder, run `git pull && uv sync`. Then run "
+    "`uv run ditto upload` again with the same options: it finds the credit and "
+    "uses it. To pay instead and keep the credit, update and add --no-credit."
 )
 
 

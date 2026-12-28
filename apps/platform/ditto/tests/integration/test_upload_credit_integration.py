@@ -458,7 +458,7 @@ async def test_no_payment_is_quoted_while_the_owner_has_a_credit():
             # What a CLI from before this feature sends.
             old_cli = await check()
             assert old_cli["error_codes"] == [ERROR_CODE_UPLOAD_CREDIT_AVAILABLE]
-            assert "Update the Ditto CLI" in old_cli["messages"][0]
+            assert "`git pull && uv sync`" in old_cli["messages"][0]
             assert old_cli["admission_token"] is None
             assert old_cli["payment_amount_rao"] is None
             # A bad signature learns nothing about credits.
