@@ -452,7 +452,9 @@ async def test_no_payment_is_quoted_while_the_owner_has_a_credit():
                 assert response.status_code == 200, response.text
                 return response.json()
 
-            await _credit(client, await _old_upload(app, miner.ss58_address))
+            reference = await _credit(
+                client, await _old_upload(app, miner.ss58_address)
+            )
             # What a CLI from before this feature sends.
             old_cli = await check()
             assert old_cli["error_codes"] == [ERROR_CODE_UPLOAD_CREDIT_AVAILABLE]
@@ -467,13 +469,22 @@ async def test_no_payment_is_quoted_while_the_owner_has_a_credit():
             assert chosen["ok"] is True
             assert chosen["payment_amount_rao"] > 0
 
-            async with app.state.session_maker() as session, session.begin():
-                await session.execute(
-                    update(EvaluationPayment)
-                    .where(EvaluationPayment.credit_origin == "operator_grant")
-                    .values(timestamp=datetime.now(UTC) - timedelta(days=91))
-                )
-            assert (await check())["ok"] is True
+            # The miner did not pay after all and uses the credit: the unpaid
+            # reservation does not stand in the way.
+            data, _files = _form(miner, reference)
+            with_credit = await client.post(
+                "/api/v1/upload/check",
+                json=_check_body(data) | {"reserve_submission_slot": True},
+            )
+            assert with_credit.json()["payment_required"] is False, with_credit.text
+            data, files = _form(miner, reference)
+            data["admission_token"] = with_credit.json()["admission_token"]
+            done = await client.post("/api/v1/upload/agent", data=data, files=files)
+            assert done.json()["payment_disposition"] == "credit_consumed", done.text
+
+            # A spent credit stops nobody from paying.
+            after = await check(sha256=_TAR_SHA, allow_identical_rescore=True)
+            assert ERROR_CODE_UPLOAD_CREDIT_AVAILABLE not in after["error_codes"]
 
 
 async def test_two_uploads_at_once_share_one_credit_only_once():
