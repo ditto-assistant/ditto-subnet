@@ -372,6 +372,7 @@ async def admin_round_preview(
             select(func.count()).where(
                 GeneratorSubmission.status == "active",
                 GeneratorSubmission.qualified_at.is_not(None),
+                GeneratorSubmission.copy_held_at.is_(None),
                 GeneratorSubmission.public_default.is_(False),
             )
         )
@@ -382,6 +383,7 @@ async def admin_round_preview(
             select(func.count()).where(
                 GeneratorSubmission.status == "active",
                 GeneratorSubmission.qualified_at.is_(None),
+                GeneratorSubmission.copy_held_at.is_(None),
             )
         )
         or 0

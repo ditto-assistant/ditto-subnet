@@ -568,6 +568,11 @@ opens, once it is scored or void.
   - `rotate_generator_probe_seed` needs the confirmation
     `ROTATE GENERATOR PROBE SEED`. Every active generator re-qualifies.
   - `rescore_generator_submission` re-qualifies an active generator now.
+  - `hold_generator_submission` needs the confirmation
+    `HOLD GENERATOR FOR REVIEW`. The generator takes no round or new dueling
+    place and earns no generator pay until `clear_generator_hold`
+    (`CLEAR GENERATOR COPY HOLD`) ends it, and keeps its place in line. The
+    miner sees a fixed neutral notice; the reason stays in the operator audit.
   - `reject_generator_submission` needs the confirmation
     `REJECT GENERATOR SUBMISSION` and `expectedStatus`. It abandons an
     in-flight qualification run and drops the generator from the ledger at

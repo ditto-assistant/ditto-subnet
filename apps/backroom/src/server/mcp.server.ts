@@ -200,6 +200,8 @@ import {
   fetchGeneratorUnreleasedCopySignal,
   fetchGeneratorUnreleasedCopySignals,
   listGeneratorSubmissions,
+  clearGeneratorHold,
+  holdGenerator,
   rejectGenerator,
   reinstateGenerator,
   rescoreGenerator,
@@ -268,6 +270,8 @@ import {
   generatorSubmissionIdInputSchema,
   generatorUnreleasedCopySignalsInputSchema,
   listGeneratorSubmissionsInputSchema,
+  clearGeneratorHoldInputSchema,
+  holdGeneratorInputSchema,
   rejectGeneratorInputSchema,
   reinstateGeneratorInputSchema,
   rescoreGeneratorInputSchema,
@@ -1000,6 +1004,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   register_default_generator: 'Register public default generator (uploadKey or sourceBase64). Write.',
   create_default_generator_upload: '5m presigned PUT for default-generator archive. Write.',
   rescore_generator_submission: 'Re-qualify active generator on fresh seeds. Write.',
+  hold_generator_submission: 'Hold generator for review; HOLD GENERATOR FOR REVIEW. Write.',
+  clear_generator_hold: 'End generator hold; CLEAR GENERATOR COPY HOLD. Write.',
   reject_generator_submission: 'Reject generator; drops from ledger. Write.',
   reinstate_generator_submission: 'Reinstate rejected generator; REINSTATE GENERATOR SUBMISSION. Write.',
   get_bounty: 'One bounty: claims, appeals, private audit.',
@@ -1938,6 +1944,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'Reject one generator by operator ruling, for example a copy the probe missed or abuse. It leaves the ledger at once, an in-flight qualification run is abandoned (its result will be refused), and it never holds another round column; the miner can still upload a new generator. expectedStatus must match the current status, and the confirmation is REJECT GENERATOR SUBMISSION. The reason is stored as the miner-visible status_reason. Requires backroom:write.',
     inputSchema: rejectGeneratorInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rejectGenerator(input, props.session.email)))
+
+  registerTool('hold_generator_submission', {
+    title: 'Hold generator for review',
+    description: 'Hold one active generator while an operator reviews it. Until the hold ends it takes no round, challenger or new dueling place and earns no generator pay; a round or dueling season that already holds it finishes. Its qualification, scores and place in line stay as they are. It is not a rejection. The miner sees a fixed neutral notice with how to respond (status_reason, review_held); the reason you give is stored in the operator audit only. A new upload on the same hotkey is not held. End it with clear_generator_hold, or reject_generator_submission. Confirmation: HOLD GENERATOR FOR REVIEW. Requires backroom:write.',
+    inputSchema: holdGeneratorInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => holdGenerator(input, props.session.email)))
+
+  registerTool('clear_generator_hold', {
+    title: 'Clear generator hold',
+    description: 'End the hold on one active generator. After a review hold (hold_generator_submission) it is back where it was, with the same place in line. After an unreleased-copy hold it is qualified at once when its last run passed on the current probe seed, else it qualifies again, and the copy check never holds it again. Audited. Confirmation: CLEAR GENERATOR COPY HOLD. Requires backroom:write.',
+    inputSchema: clearGeneratorHoldInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', false),
+  }, async (input) => write(() => clearGeneratorHold(input, props.session.email)))
 
   registerTool('reinstate_generator_submission', {
     title: 'Reinstate generator submission',

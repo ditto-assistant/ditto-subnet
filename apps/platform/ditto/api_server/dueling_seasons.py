@@ -322,7 +322,11 @@ async def season_candidates(
         if sub.status != "active":
             why = f"submission is {sub.status}"
         elif sub.copy_held_at is not None:
-            why = "submission is held for copy review"
+            why = (
+                "submission is held for operator review"
+                if sub.review_held
+                else "submission is held for copy review"
+            )
         elif sub.qualified_at is None:
             why = "submission is not qualified"
         if why is None:
@@ -540,7 +544,7 @@ async def freeze_columns(
         if battery.grading_bench_version not in accepted:
             continue
         sub = await session.get(GeneratorSubmission, battery.submission_id)
-        if sub is None or sub.status != "active":
+        if sub is None or sub.status != "active" or sub.copy_held_at is not None:
             continue
         if sub.source_sha256 != battery.source_sha256:
             continue
@@ -2655,13 +2659,22 @@ def _fail_slice(row: DuelingSlicePreparation, error: str, *, now: datetime) -> N
 async def lease_battery_work(
     session: AsyncSession, *, now: datetime
 ) -> DuelingWork | None:
-    """Lease every waiting battery candidate of the oldest committed season."""
+    """Lease every waiting battery candidate of the oldest committed season.
+
+    A held generator's battery keeps waiting: it runs if the hold ends before
+    the season opens, and holds back no other season meanwhile."""
+    not_held = DuelingSeasonBattery.submission_id.not_in(
+        select(GeneratorSubmission.submission_id).where(
+            GeneratorSubmission.copy_held_at.is_not(None)
+        )
+    )
     first = await session.scalar(
         select(DuelingSeasonBattery)
         .join(DuelingSeason, DuelingSeason.id == DuelingSeasonBattery.season_id)
         .where(
             DuelingSeason.status == "committed",
             DuelingSeasonBattery.status.in_(("pending", "leased")),
+            not_held,
             (DuelingSeasonBattery.lease_expires_at.is_(None))
             | (DuelingSeasonBattery.lease_expires_at <= now),
         )
@@ -2679,6 +2692,7 @@ async def lease_battery_work(
             .where(
                 DuelingSeasonBattery.season_id == season.id,
                 DuelingSeasonBattery.status.in_(("pending", "leased")),
+                not_held,
                 (DuelingSeasonBattery.lease_expires_at.is_(None))
                 | (DuelingSeasonBattery.lease_expires_at <= now),
             )

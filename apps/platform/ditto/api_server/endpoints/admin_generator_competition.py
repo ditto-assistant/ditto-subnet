@@ -31,6 +31,8 @@ from ditto.api_models.generator import (
     PROBE_ROTATION_CONFIRMATION,
     REINSTATE_SUBMISSION_CONFIRMATION,
     REJECT_SUBMISSION_CONFIRMATION,
+    REVIEW_HOLD_CONFIRMATION,
+    REVIEW_HOLD_NOTICE,
     AdminGeneratorProbeResponse,
     AdminGeneratorProbeRotateRequest,
     AdminGeneratorPromotionCandidatesResponse,
@@ -457,10 +459,13 @@ async def admin_submission_detail(
         ],
         operator_ruling=ruling,
         reinstate_blockers=blockers,
-        copy_hold_reason=row.copy_hold_reason,
+        copy_hold_reason=None if row.review_held else row.copy_hold_reason,
         copy_hold_matched_submission_id=row.copy_hold_matched_submission_id,
         copy_hold_cleared_at=row.copy_hold_cleared_at,
         copy_hold_cleared_by=row.copy_hold_cleared_by,
+        review_held_at=(
+            row.copy_held_at if row.status == "active" and row.review_held else None
+        ),
     )
 
 
@@ -859,6 +864,10 @@ async def rescore_submission(
     row, reason, actor = await _locked_submission(session, submission_id, payload)
     if row.status != "active":
         raise HTTPException(status_code=409, detail="only an active generator runs")
+    if row.copy_held_at is not None:
+        raise HTTPException(
+            status_code=409, detail="submission is held; clear the hold first"
+        )
     now = datetime.now(UTC)
     row.next_run_at = now
     row.qualified_at = None
@@ -919,6 +928,67 @@ async def reject_submission(
 
 
 @router.post(
+    "/submissions/{submission_id}/review-hold",
+    response_model=AdminGeneratorSubmissionDetail,
+)
+async def hold_submission_for_review(
+    submission_id: UUID,
+    payload: AdminGeneratorSubmissionActionRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> AdminGeneratorSubmissionDetail:
+    """Hold one active generator while an operator reviews it.
+
+    It takes no round, challenger or dueling place and earns no generator pay
+    until ``clear-copy-hold`` ends the review or it is rejected. Its
+    qualification, scores and place in line stay as they are. The miner sees
+    :data:`REVIEW_HOLD_NOTICE`; the operator's reason goes to the audit only.
+    """
+    if payload.confirmation != REVIEW_HOLD_CONFIRMATION:
+        raise HTTPException(
+            status_code=409,
+            detail=f"confirmation must be exactly {REVIEW_HOLD_CONFIRMATION}",
+        )
+    row, reason, actor = await _locked_submission(session, submission_id, payload)
+    if row.status != "active" or row.public_default:
+        raise HTTPException(
+            status_code=409, detail="only an active miner generator can be held"
+        )
+    if row.copy_held_at is not None:
+        raise HTTPException(status_code=409, detail="submission is already held")
+    now = datetime.now(UTC)
+    detail = {
+        "previous_status_reason": row.status_reason,
+        "previous_matched_submission_id": (
+            str(row.copy_hold_matched_submission_id)
+            if row.copy_hold_matched_submission_id
+            else None
+        ),
+    }
+    if row.lease_run_id is not None:
+        # Its result would overwrite the hold; it qualifies after the review.
+        await abandon_run(session, row.lease_run_id, now=now)
+        clear_lease(row, now=now)
+    row.copy_held_at = now
+    row.copy_hold_reason = REVIEW_HOLD_NOTICE
+    row.copy_hold_matched_submission_id = None
+    row.status_reason = REVIEW_HOLD_NOTICE
+    row.updated_at = now
+    record_operator_action(
+        session,
+        action="hold_for_review",
+        subject=str(row.submission_id),
+        actor=actor,
+        reason=reason,
+        detail=detail,
+        # The payment replay reads the hold's start and end from the audit.
+        created_at=now,
+    )
+    await session.commit()
+    return await admin_submission_detail(submission_id, _admin, session)
+
+
+@router.post(
     "/submissions/{submission_id}/clear-copy-hold",
     response_model=AdminGeneratorSubmissionDetail,
 )
@@ -928,7 +998,10 @@ async def clear_submission_copy_hold(
     _admin: AdminDep,
     session: SessionDep,
 ) -> AdminGeneratorSubmissionDetail:
-    """Clear an active unreleased-copy hold on one generator submission.
+    """Clear an active hold on one generator submission, copy or review.
+
+    After a review hold it is exactly where it was: same qualification, same
+    place in line. The rest applies to an unreleased-copy hold.
 
     Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
     qualification run passed in the current probe epoch, it becomes qualified
@@ -943,21 +1016,30 @@ async def clear_submission_copy_hold(
     if row.status != "active" or row.copy_held_at is None:
         raise HTTPException(
             status_code=409,
-            detail="submission does not have an active copy hold",
+            detail="submission does not have an active hold",
         )
     now = datetime.now(UTC)
     previous_reason = row.copy_hold_reason
+    review = row.review_held
     matched_id = row.copy_hold_matched_submission_id
     row.copy_held_at = None
     row.copy_hold_reason = None
-    row.copy_hold_cleared_at = now
-    row.copy_hold_cleared_by = actor
+    if not review:
+        # Exempts it from the copy check from now on, which a review says
+        # nothing about.
+        row.copy_hold_cleared_at = now
+        row.copy_hold_cleared_by = actor
     row.status_reason = None
     row.updated_at = now
     runs = await list_runs(session, submission_id, limit=5)
     latest = next((r for r in runs if r.status != "abandoned"), None)
     probe = await current_probe_epoch(session, create=False)
-    if (
+    if review:
+        # Its place in line is its qualification time: leave it. One held
+        # before it qualified runs now.
+        if row.qualified_at is None:
+            row.next_run_at = now
+    elif (
         latest is not None
         and latest.status == "qualified"
         and probe is not None
@@ -974,10 +1056,12 @@ async def clear_submission_copy_hold(
         actor=actor,
         reason=reason,
         detail={
+            "review_hold": review,
             "previous_copy_hold_reason": previous_reason,
             "matched_submission_id": str(matched_id) if matched_id else None,
             "qualified_immediately": row.qualified_at is not None,
         },
+        created_at=now,
     )
     await session.commit()
     return await admin_submission_detail(submission_id, _admin, session)
@@ -1043,7 +1127,11 @@ async def list_generator_unreleased_copy_signals(
                 owner_key=sub.owner_key,
                 name=sub.name,
                 status=sub.status,
-                copy_held=(sub.status == "active" and sub.copy_held_at is not None),
+                copy_held=(
+                    sub.status == "active"
+                    and sub.copy_held_at is not None
+                    and not sub.review_held
+                ),
                 submitted_at=sub.submitted_at,
                 mode=sig.mode,
                 flagged=sig.flagged,
@@ -1093,7 +1181,9 @@ async def get_generator_unreleased_copy_signal(
     recorded = await session.get(
         GeneratorUnreleasedCopySignal, (submission_id, SIGNAL_VERSION)
     )
-    copy_held = sub.status == "active" and sub.copy_held_at is not None
+    copy_held = (
+        sub.status == "active" and sub.copy_held_at is not None and not sub.review_held
+    )
     sub_id = sub.submission_id
     miner_hotkey = sub.miner_hotkey
     owner_key = sub.owner_key
@@ -1238,7 +1328,8 @@ async def reinstate_submission(
         session, miner_hotkey=row.miner_hotkey, keep=row.submission_id, now=now
     )
     row.status = "active"
-    row.status_reason = None
+    # A hold set before the rejection still applies until it is cleared.
+    row.status_reason = row.copy_hold_reason if row.copy_held_at is not None else None
     row.qualified_at = None
     row.attempts = 0
     row.next_run_at = now

@@ -45,6 +45,8 @@ import {
   generatorUnreleasedCopySignalsInputSchema,
   generatorPromotionInputSchema,
   listGeneratorSubmissionsInputSchema,
+  clearGeneratorHoldInputSchema,
+  holdGeneratorInputSchema,
   rejectGeneratorInputSchema,
   reinstateGeneratorInputSchema,
   rescoreGeneratorInputSchema,
@@ -305,6 +307,37 @@ export async function rescoreGenerator(rawInput: unknown, actor: string) {
       },
     ),
   )
+}
+
+/** Hold an active generator for operator review, or end any hold on it. */
+async function changeGeneratorHold(
+  path: 'review-hold' | 'clear-copy-hold',
+  input: { submissionId: string, reason: string, confirmation: string },
+  actor: string,
+) {
+  return generatorSubmissionDetailSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/${path}`,
+      {
+        method: 'POST',
+        actor,
+        body: {
+          expected_status: 'active',
+          reason: input.reason,
+          actor,
+          confirmation: input.confirmation,
+        },
+      },
+    ),
+  )
+}
+
+export async function holdGenerator(rawInput: unknown, actor: string) {
+  return changeGeneratorHold('review-hold', holdGeneratorInputSchema.parse(rawInput), actor)
+}
+
+export async function clearGeneratorHold(rawInput: unknown, actor: string) {
+  return changeGeneratorHold('clear-copy-hold', clearGeneratorHoldInputSchema.parse(rawInput), actor)
 }
 
 export async function rejectGenerator(rawInput: unknown, actor: string) {

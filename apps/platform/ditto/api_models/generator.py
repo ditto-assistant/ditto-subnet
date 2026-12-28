@@ -106,6 +106,15 @@ PROBE_ROTATION_CONFIRMATION = "ROTATE GENERATOR PROBE SEED"
 REJECT_SUBMISSION_CONFIRMATION = "REJECT GENERATOR SUBMISSION"
 REINSTATE_SUBMISSION_CONFIRMATION = "REINSTATE GENERATOR SUBMISSION"
 CLEAR_COPY_HOLD_CONFIRMATION = "CLEAR GENERATOR COPY HOLD"
+REVIEW_HOLD_CONFIRMATION = "HOLD GENERATOR FOR REVIEW"
+REVIEW_HOLD_NOTICE = (
+    "Under review by the SN118 team. While the review is open, this generator "
+    "holds no round or dueling place and earns no generator pay. It keeps its "
+    "place in line. This is not a rejection. To add information, contact the "
+    "SN118 team on Discord and name this submission."
+)
+"""What a miner sees while an operator reviews a generator. The operator's own
+reason is kept in the audit only."""
 
 
 def source_signature_payload(
@@ -772,6 +781,9 @@ class GeneratorSubmissionSummary(GeneratorModel):
     """True while an active submission is held for operator copy review."""
     copy_held_at: datetime | None = None
     """When the active copy hold was placed, if any."""
+    review_held: bool = False
+    """True while an operator reviews an active submission: no places, no pay,
+    no verdict. ``status_reason`` tells the miner what it means."""
 
 
 class GeneratorSubmissionListResponse(GeneratorModel):
@@ -987,6 +999,8 @@ class AdminGeneratorSubmissionDetail(GeneratorModel):
     """When an operator cleared a copy hold on this submission."""
     copy_hold_cleared_by: str | None = None
     """Operator actor who cleared the copy hold."""
+    review_held_at: datetime | None = None
+    """When the operator review hold on this submission was set, while it lasts."""
 
 
 class AdminGeneratorSubmissionListResponse(GeneratorModel):

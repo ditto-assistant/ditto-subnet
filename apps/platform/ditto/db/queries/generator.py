@@ -136,11 +136,17 @@ def record_operator_action(
     actor: str,
     reason: str,
     detail: dict | None = None,
+    created_at: datetime | None = None,
 ) -> GeneratorOperatorAction:
-    """Append one operator action to the audit; committed with the action."""
+    """Append one operator action to the audit; committed with the action.
+
+    ``created_at`` dates it exactly like the row it changes; the default is the
+    database's transaction time."""
     row = GeneratorOperatorAction(
         action=action, subject=subject, actor=actor, reason=reason, detail=detail
     )
+    if created_at is not None:
+        row.created_at = created_at
     session.add(row)
     return row
 
@@ -331,7 +337,12 @@ async def restore_superseded(
     if prior is None:
         return None
     prior.status = "active"
-    prior.status_reason = restored_reason(rejected.submission_id)
+    # A hold outlives the replacement, so its notice does too.
+    prior.status_reason = (
+        prior.copy_hold_reason
+        if prior.copy_held_at is not None
+        else restored_reason(rejected.submission_id)
+    )
     prior.qualified_at = None
     prior.attempts = 0
     prior.next_run_at = now
