@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.597.0 (2026-12-28)
+
+### Features
+
+- **platform,miner-cli**: Use a free upload credit without flags
+  ([#4056](https://github.com/ditto-assistant/ditto-subnet/pull/4056),
+  [`e151740`](https://github.com/ditto-assistant/ditto-subnet/commit/e15174093f305be233d238fcf62b5ecf8ab66d00))
+
+
 ## v0.596.0 (2026-12-27)
 
 ### Features
