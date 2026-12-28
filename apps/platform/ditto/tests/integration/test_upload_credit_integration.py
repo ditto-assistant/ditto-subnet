@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 import bittensor
 import httpx
+import pytest
 from sqlalchemy import select, update
 
 from ditto.api_models.readmission import readmission_signature_payload
@@ -39,6 +40,15 @@ from ditto.tests.integration.test_upload_agent_integration import (  # noqa: F40
 )
 
 _TOKEN = "test-admin-token-at-least-32-characters"
+
+
+@pytest.fixture(autouse=True)
+def _clean_database(session_maker) -> None:
+    """Uploads obey the CLA policy and open reservations, and other tests on this
+    worker leave both behind. ``session_maker`` starts from a reset database."""
+    del session_maker
+
+
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}", "X-Admin-Actor": "operator"}
 _OLD_FEE_RAO = 1_000
 
