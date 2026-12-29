@@ -1,13 +1,14 @@
 # aws-fast-executor
 
-Small fine-tuned models behind HTTPS on one `g6.xlarge` (one NVIDIA L4,
-24 GB) in `us-east-1`, for a Ditto product test. The backend calls them with
-one bearer (`DITTO_EXECUTOR_*`, ditto-assistant/backend#5176; the doc pointer,
-backend#5375).
+Small fine-tuned models behind HTTPS on one GPU instance in `us-east-1`
+(production runs `g6e.xlarge`, one NVIDIA L40S 48 GB / 32 GiB RAM; `gpu-l4`
+on `g6.xlarge` remains supported for text-only 16k budgets). The backend calls
+them with one bearer (`DITTO_EXECUTOR_*`, ditto-assistant/backend#5176; the
+doc pointer, backend#5375).
 
 | Server | Model (public Hippius Hub `ditto` project, or Hugging Face) | Endpoint |
 |---|---|---|
-| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.5-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
+| Code Mode executor (main agent) | `ditto/qwen35-9b-codemode-executor:v6.5-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`, 131k ctx + vision on `gpu-l40s`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
 | Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v3 `ditto/qwen3-emb-docpointer:v3-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
 | CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v3-r32-warm` (the r=32 LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
@@ -17,7 +18,7 @@ switches, both `false`, turn it on in two reviewed applies:
 | Switch | Creates | Cost |
 |---|---|---|
 | `enable_fast_executor_secrets` | two empty Secrets Manager containers | about $0.80/month |
-| `enable_fast_executor` | the code bucket and the GPU instance | **g6.xlarge ≈ $0.80/hour on demand** (≈ $590/month if left on), plus about $8/month for the 100 GB gp3 root volume and $3.65/month for the public IPv4 |
+| `enable_fast_executor` | the code bucket and the GPU instance | **g6e.xlarge (L40S) ≈ $1.86/hour on demand** (or g6.xlarge L4 ≈ $0.80/hour), plus about $8/month for the 100 GB gp3 root volume and $3.65/month for the public IPv4 |
 
 The network (VPC, subnet, route, and the one HTTPS security group) is
 `aws-bootstrap`'s, behind its own switch (`enable_fast_executor_network`).
@@ -120,16 +121,24 @@ backend --HTTPS 443, Bearer--> Caddy (TLS, bearer, exact routes) --internal net-
 
 ## Serving and GPU memory
 
-One pinned image, `vllm/vllm-openai:v0.32.0` (by digest), runs all four: vLLM
-for the executor and the tools head, and its own Python (torch 2.13,
-transformers 5.19, accelerate) for the CPM packer and the doc pointer. Both
-vLLM servers run `--language-model-only` (no vision tower).
+One pinned image, `vllm/vllm-openai:v0.32.0` (by digest), runs all servers: vLLM
+for the executor (and retired tools head v1 when enabled), and its own Python
+(torch 2.13, transformers 5.19, accelerate) for the CPM packer and the doc
+pointer. When `executor_enable_vision = true` (production on `gpu-l40s`), the
+executor loads its Qwen3.5 vision tower with
+`--limit-mm-per-prompt '{"image": 8, "video": 0}'`; otherwise it runs
+`--language-model-only` (as the tools head always does).
 
-| Server | Flags | Budget | Measured peak |
+| Server | Flags (`gpu-l40s` prod) | Budget | Notes |
 |---|---|---|---|
-| executor (`v6.4-9B-FP8`) | `--max-model-len 16384`, `--max-num-seqs 64`, `--kv-cache-memory-bytes` 3 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.65` | weights 10.29 GiB + 3 GiB KV (80,195 tokens, 4.89× full 16k concurrency) + ~1.18 GiB CUDA graphs/activations (11.6 GiB fixed budgeted) | 14.47 GiB |
-| doc pointer + tools head v2 | bfloat16, PyTorch cap 3.5 GiB (`docpointer_gpu_memory_gib`), plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + concurrent 128-tool / 8,192-token batches | 2.75 GiB (3.5 GiB cap avoids 503 allocator bursts) |
+| executor (`v6.5-9B-FP8`) | `--max-model-len 131072`, `--max-num-seqs 64`, `--limit-mm-per-prompt '{"image": 8, "video": 0}'`, `--kv-cache-memory-bytes` 16 GiB (`executor_kv_cache_gib`), guard `--gpu-memory-utilization 0.70` | 13.5 GiB fixed (weights + vision tower + CUDA graphs) + 16 GiB KV (~427k tokens, ~3.26× full 131k concurrency) | 29.5 GiB budgeted |
+| doc pointer + tools head v2 | bfloat16, PyTorch cap 3.5 GiB (`docpointer_gpu_memory_gib`), 4 GiB host cap, plus 0.5 GiB budgeted for its CUDA context | weights 1.93 GiB (two 0.6B encoders sharing one 0.3 GiB embedding table) + concurrent 128-tool / 8,192-token batches | 2.75 GiB steady (3.5 GiB cap) |
 | CPM packer | bfloat16, `torch.cuda.set_per_process_memory_fraction` cap 3 GiB (`cpm_gpu_memory_gib`) | 2.45 GiB for one 8k-token document | 3.0 GiB (at the cap) |
+
+Total budgeted peak on `gpu-l40s` (`g6e.xlarge`, 44 GiB usable / 32 GiB RAM) is
+**36.9 GiB**, leaving 7.1 GiB headroom for vision encoder bursts and long 131k
+prefills. On `gpu-l4` (`g6.xlarge`, 22 GiB usable / 16 GiB RAM, text-only 16k
+ctx, 3 GiB KV, 0.65 guard), total budgeted peak stays **22.0 / 22.0 GiB**.
 
 The KV cache is a fixed size, not a fraction, so the split does not depend on
 start order. vLLM still refuses to start unless its `--gpu-memory-utilization`

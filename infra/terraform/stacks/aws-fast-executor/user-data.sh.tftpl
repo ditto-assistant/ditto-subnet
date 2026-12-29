@@ -171,7 +171,7 @@ exec /usr/bin/docker run --rm --name "$name" \
   '${vllm_image}' \
   -c 'export VLLM_API_KEY="$(cat /run/secrets/executor-api-key)"
     exec vllm serve /model --host 0.0.0.0 --port 8000 \
-      --disable-uvicorn-access-log --language-model-only "$@"' \
+      --disable-uvicorn-access-log "$@"' \
   vllm "$@"
 DITTO_VLLM_EOF
 
@@ -183,6 +183,11 @@ cat >"$lib_dir/run-executor.sh" <<'DITTO_EXECUTOR_EOF'
 exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-executor vllm executor \
   --served-model-name '${served_model_name}' --max-model-len '${max_model_len}' \
   --max-num-seqs '${executor_max_num_seqs}' \
+%{ if executor_enable_vision ~}
+  --limit-mm-per-prompt '{"image": 8, "video": 0}' \
+%{ else ~}
+  --language-model-only \
+%{ endif ~}
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details \
   --default-chat-template-kwargs '{"enable_thinking": false}' \
   --kv-cache-memory-bytes '${executor_kv_cache_bytes}' --gpu-memory-utilization '${executor_gpu_memory_utilization}'
@@ -193,6 +198,7 @@ cat >"$lib_dir/run-embed.sh" <<'DITTO_EMBED_EOF'
 #!/bin/bash
 exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-embed embed tools_head \
   --served-model-name '${tools_head_served_name}' \
+  --language-model-only \
   --runner pooling --convert embed \
   --pooler-config '{"pooling_type": "LAST", "use_activation": true}' \
   --max-model-len 512 --kv-cache-memory-bytes '${embed_kv_cache_bytes}' \

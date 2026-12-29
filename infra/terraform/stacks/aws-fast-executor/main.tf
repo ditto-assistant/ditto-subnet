@@ -374,6 +374,7 @@ locals {
     cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])
     docpointer_server_py_sha256      = sha256(local.boot_code["docpointer_server.py"])
     enable_executor                  = var.enable_executor
+    executor_enable_vision           = var.executor_enable_vision
     enable_docpointer_v1             = var.enable_docpointer_v1
     enable_tools_head_v1             = var.enable_tools_head_v1
     enable_docpointer_v2             = var.enable_docpointer_v2
