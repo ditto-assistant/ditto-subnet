@@ -195,7 +195,9 @@ def caddyfile(
     for index, (method, path, name) in enumerate(ROUTES):
         timeout = "300s" if name == "executor" else "60s"
         body_cap = (
-            "" if name == "executor" else "\t\trequest_body {\n\t\t\tmax_size 4MB\n\t\t}\n"
+            ""
+            if name == "executor"
+            else "\t\trequest_body {\n\t\t\tmax_size 4MB\n\t\t}\n"
         )
         routes += (
             f"\t@route{index} {{\n\t\tmethod {method}\n\t\tpath {path}\n\t}}\n"
