@@ -7,9 +7,9 @@ backend#5375).
 
 | Server | Model (public Hippius Hub `ditto` project, or Hugging Face) | Endpoint |
 |---|---|---|
-| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.4-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
-| Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v2 `ditto/qwen3-emb-docpointer:v2-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
-| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v2-r16-warm` (the LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
+| Code Mode executor | `ditto/qwen35-9b-codemode-executor:v6.5-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
+| Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v3 `ditto/qwen3-emb-docpointer:v3-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
+| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v3-r32-warm` (the r=32 LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
 **Inert by default.** Merging and applying this root creates nothing. Two
 switches, both `false`, turn it on in two reviewed applies:

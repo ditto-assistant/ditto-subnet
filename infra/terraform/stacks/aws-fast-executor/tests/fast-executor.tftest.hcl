@@ -182,18 +182,18 @@ run "enabled_executor_shape" {
   assert {
     condition = (
       local.executor_config.models.executor.repository == "ditto/qwen35-9b-codemode-executor" &&
-      local.executor_config.models.executor.revision == "v6.4-fp8" &&
-      local.executor_config.models.executor.sha256["model-00001-of-00003.safetensors"] == "90181d4f940b6c9c9bcf1b451f0fc3a73843d477ea1209d8a087e388e607eb84" &&
+      local.executor_config.models.executor.revision == "v6.5-fp8" &&
+      local.executor_config.models.executor.sha256["model-00001-of-00003.safetensors"] == "b25f1f76e363e2fed57b140e8f7de74a966c8a98ad61fd0cd2b7e08fc55caf3a" &&
       local.executor_config.models.executor.sha256["model.safetensors.index.json"] == "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0" &&
-      local.executor_config.models.cpm.revision == "v2-r16-warm" &&
-      local.executor_config.models.cpm.sha256["span_head.safetensors"] == "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7" &&
+      local.executor_config.models.cpm.revision == "v3-r32-warm" &&
+      local.executor_config.models.cpm.sha256["span_head.safetensors"] == "ac55410c2a2febcfecc170a138f68752967ab821f05a3ae8edcdec59b01448a9" &&
       local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17" &&
-      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
-      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48" &&
+      local.executor_config.models.docpointer_v2.revision == "v3-0.6b-distill" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "4f16f9bd482595e3810437872a9dc135deb9742bb7ab693d337643e48c3b06fd" &&
       local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
       local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
-    error_message = "The boot pulls executor v6.4-fp8, CPM v2-r16-warm on its pinned base, DocPointer v2 0.6B distilled, and Tools Head v2 0.6B, all files pinned."
+    error_message = "The boot pulls executor v6.5-fp8, CPM v3-r32-warm on its pinned base, DocPointer v3 0.6B distilled, and Tools Head v2 0.6B, all files pinned."
   }
   assert {
     condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
@@ -465,7 +465,7 @@ run "pins_the_cpm_rule_beside_the_revision" {
   }
 
   assert {
-    condition     = local.executor_config.models.cpm.rule_sha256 == "dde3f495ff4ec8ba34be309cc99da1c22542f7148a7fd0e95d6ed3904afa66e2"
+    condition     = local.executor_config.models.cpm.rule_sha256 == "6074fa32077ac8d1b54e446f7841bdf0bb9d419bb9c941d44866919e15a6f1ac"
     error_message = "The boot config carries the reviewed rule pin; prepare.py checks cpm_server.py against it."
   }
 }
@@ -504,12 +504,12 @@ run "docpointer_v2_prod_shape" {
   assert {
     condition = (
       !contains(keys(local.executor_config.models), "executor") &&
-      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
-      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48" &&
+      local.executor_config.models.docpointer_v2.revision == "v3-0.6b-distill" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors"] == "4f16f9bd482595e3810437872a9dc135deb9742bb7ab693d337643e48c3b06fd" &&
       local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
       local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
-    error_message = "DocPointer v2 and Tools Head v2 are pinned file-by-file, and the disabled executor is omitted."
+    error_message = "DocPointer v3 and Tools Head v2 are pinned file-by-file, and the disabled executor is omitted."
   }
   assert {
     condition = (
@@ -551,8 +551,8 @@ run "allows_docpointer_v2_with_executor_on_l40s" {
   }
 
   assert {
-    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v6.4-fp8" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
-    error_message = "On gpu-l40s (48 GB L40S), executor v6.4-fp8 and DocPointer v2 + retired v1 models run together with the NVIDIA L40S GPU check."
+    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v6.5-fp8" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
+    error_message = "On gpu-l40s (48 GB L40S), executor v6.5-fp8 and DocPointer v3 + retired v1 models run together with the NVIDIA L40S GPU check."
   }
 }
 
@@ -577,16 +577,16 @@ run "latest_only_models_fit_on_l4" {
   assert {
     condition = (
       contains(keys(local.executor_config.models), "executor") &&
-      local.executor_config.models.executor.revision == "v6.4-fp8" &&
+      local.executor_config.models.executor.revision == "v6.5-fp8" &&
       contains(keys(local.executor_config.models), "docpointer_v2") &&
-      local.executor_config.models.docpointer_v2.revision == "v2-0.6b-distill" &&
+      local.executor_config.models.docpointer_v2.revision == "v3-0.6b-distill" &&
       contains(keys(local.executor_config.models), "tools_head_v2") &&
       contains(keys(local.executor_config.models), "cpm") &&
       !contains(keys(local.executor_config.models), "tools_head") &&
       !contains(keys(local.executor_config.models), "docpointer_base") &&
       !contains(keys(local.executor_config.models), "docpointer_query")
     )
-    error_message = "Latest-only L4 config pulls only Executor v6.4-fp8, DocPointer v2 0.6B distilled, Tools Head v2, and CPM v2, omitting retired v1 checkpoints."
+    error_message = "Latest-only L4 config pulls only Executor v6.5-fp8, DocPointer v3 0.6B distilled, Tools Head v2, and CPM v3, omitting retired v1 checkpoints."
   }
   assert {
     condition = (

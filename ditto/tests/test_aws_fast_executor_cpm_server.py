@@ -237,8 +237,8 @@ def _reference_decode(logits, k, max_span, seg):
     return chosen, n_hat
 
 
-def test_the_recall_rule_is_v2_r16_warm() -> None:
-    # Unified rule calibrated for v2-r16-warm on LT seed 108 + st-calib.
+def test_the_recall_rule_is_v3_r32_warm() -> None:
+    # Unified rule validated for v3-r32-warm (97.33% contained / 100% null_correct).
     assert (cs.RECALL_TOP_M, cs.RECALL_EXTRA, cs.RECALL_MARGIN, cs.RECALL_BUDGET) == (
         3,
         0,
@@ -246,7 +246,7 @@ def test_the_recall_rule_is_v2_r16_warm() -> None:
         600,
     )
     assert cs.RECALL_RULE == {
-        "checkpoint": "ditto/qwen35-cpm-span:v2-r16-warm",
+        "checkpoint": "ditto/qwen35-cpm-span:v3-r32-warm",
         "top_m": 3,
         "extra": 0,
         "margin": -4.0,
