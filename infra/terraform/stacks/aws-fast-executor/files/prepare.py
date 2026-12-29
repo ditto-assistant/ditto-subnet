@@ -188,14 +188,19 @@ def caddyfile(
         "\t@docpointer {\n\t\tmethod POST\n\t\tpath /v1/embeddings\n"
         + body_match
         + "\t}\n\thandle @docpointer {\n"
+        + "\t\trequest_body {\n\t\t\tmax_size 4MB\n\t\t}\n"
         + proxy.format(upstream=upstreams["docpointer"], timeout="60s")
         + "\t}\n\n"
     )
     for index, (method, path, name) in enumerate(ROUTES):
         timeout = "300s" if name == "executor" else "60s"
+        body_cap = (
+            "" if name == "executor" else "\t\trequest_body {\n\t\t\tmax_size 4MB\n\t\t}\n"
+        )
         routes += (
             f"\t@route{index} {{\n\t\tmethod {method}\n\t\tpath {path}\n\t}}\n"
             f"\thandle @route{index} {{\n"
+            + body_cap
             + proxy.format(upstream=upstreams[name], timeout=timeout)
             + "\t}\n\n"
         )
@@ -224,7 +229,7 @@ def caddyfile(
         "\t}\n"
         "\n"
         "\trequest_body {\n"
-        "\t\tmax_size 4MB\n"
+        "\t\tmax_size 20MB\n"
         "\t}\n"
         "\n"
         "\t# Every path needs the exact bearer: an unauthenticated caller gets\n"

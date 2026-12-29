@@ -510,15 +510,16 @@ def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None
     embed = _heredoc("DITTO_EMBED_EOF")
     for flag in (
         "--runner pooling --convert embed",
+        "--language-model-only",
         """--pooler-config '{"pooling_type": "LAST", "use_activation": true}'""",
         "--max-model-len 512",
         "--kv-cache-memory-bytes '${embed_kv_cache_bytes}'",
         "--gpu-memory-utilization 0.2",
     ):
         assert flag in embed, flag
-    assert "--disable-uvicorn-access-log --language-model-only" in _heredoc(
-        "DITTO_VLLM_EOF"
-    )
+    assert "--disable-uvicorn-access-log" in _heredoc("DITTO_VLLM_EOF")
+    assert "--language-model-only" in executor
+    assert """--limit-mm-per-prompt '{"image": 8, "video": 0}'""" in executor
     assert "--enable-log-requests" not in USER_DATA
     cpm = _heredoc("DITTO_CPM_EOF")
     assert "--dtype bfloat16 --gpu-memory-gib '${cpm_gpu_memory_gib}'" in cpm
@@ -620,6 +621,8 @@ def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
     assert (
         f"header_regexp Content-Length {prepare.CONTENT_LENGTH_OVER_CAP}" in too_large
     )
+    assert "max_size 20MB" in rendered
+    assert "max_size 4MB" in docpointer
     assert (
         "disable_http_challenge" in rendered
         and "auto_https disable_redirects" in rendered

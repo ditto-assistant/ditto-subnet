@@ -39,9 +39,15 @@ variable "enable_fast_executor" {
 }
 
 variable "enable_executor" {
-  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.5-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
+  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.5-9B-FP8 with 3 GiB KV cache, or about 29.5 GiB on the L40S with vision enabled and 16 GiB KV cache). Disable when the host serves only embedding/CPM models."
   type        = bool
   default     = true
+}
+
+variable "executor_enable_vision" {
+  description = "Enable the Qwen3.5 vision encoder on the executor (omits --language-model-only and passes --limit-mm-per-prompt '{\"image\": 8, \"video\": 0}'). Set true on gpu-l40s for multimodal main-agent turns; keep false on gpu-l4 where VRAM is tight."
+  type        = bool
+  default     = false
 }
 
 variable "enable_docpointer_v1" {
@@ -553,9 +559,10 @@ locals {
     # Measured peak minus its KV cache: weights, activations, CUDA graphs and
     # the CUDA context. Executor v6.5-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
     # 10.29 GiB weights + ~1.18 GiB graphs/activations (14.47 GiB total with
-    # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB). Retired tools head v1:
-    # 3.1 - 0.5 = 2.6 GiB.
-    executor_fixed_gib = 11.6
+    # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB text-only; +1.9 GiB
+    # budgeted when executor_enable_vision loads the vision tower and multimodal
+    # profiling activations -> 13.5 GiB). Retired tools head v1: 3.1 - 0.5 = 2.6 GiB.
+    executor_fixed_gib = var.executor_enable_vision ? 13.5 : 11.6
     embed_fixed_gib    = 2.6
     # Whole-device burst peak overhead minus per-server peaks.
     device_gib = 0.4
@@ -581,13 +588,13 @@ variable "executor_gpu_memory_utilization" {
 }
 
 variable "executor_kv_cache_gib" {
-  description = "Executor vLLM KV cache (GiB). 3 GiB holds ~80,195 tokens (~4.89x full 16k concurrency) on Qwen3.5-9B hybrid GDN/Mamba."
+  description = "Executor vLLM KV cache (GiB). 3 GiB holds ~80,195 tokens (~4.89x full 16k concurrency) on Qwen3.5-9B hybrid GDN/Mamba; 16 GiB on gpu-l40s holds ~427k tokens (~3.26x full 131k concurrency)."
   type        = number
   default     = 3
 
   validation {
-    condition     = var.executor_kv_cache_gib >= 1 && var.executor_kv_cache_gib <= 12
-    error_message = "executor_kv_cache_gib must be from 1 to 12."
+    condition     = var.executor_kv_cache_gib >= 1 && var.executor_kv_cache_gib <= (var.size == "gpu-l40s" ? 24 : 12)
+    error_message = "executor_kv_cache_gib must be from 1 to 12 on gpu-l4 (or up to 24 on gpu-l40s)."
   }
 }
 

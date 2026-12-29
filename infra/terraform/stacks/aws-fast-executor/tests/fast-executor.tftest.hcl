@@ -37,6 +37,8 @@ variables {
   size                            = "gpu-l4"
   executor_hostname               = "executor.test.heyditto.ai"
   enable_executor                 = true
+  executor_enable_vision          = false
+  max_model_len                   = 16384
   enable_docpointer_v1            = false
   enable_tools_head_v1            = false
   enable_docpointer_v2            = true
@@ -630,4 +632,50 @@ run "rejects_disabling_tools_head_v1_without_v2" {
     enable_docpointer_v2 = false
   }
   expect_failures = [var.enable_docpointer_v2]
+}
+
+run "l40s_main_agent_vision_131k" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets    = true
+    enable_fast_executor            = true
+    size                            = "gpu-l40s"
+    enable_executor                 = true
+    executor_enable_vision          = true
+    max_model_len                   = 131072
+    enable_docpointer_v1            = false
+    enable_tools_head_v1            = false
+    enable_docpointer_v2            = true
+    executor_kv_cache_gib           = 16
+    executor_gpu_memory_utilization = 0.70
+    executor_max_num_seqs           = 64
+    docpointer_gpu_memory_gib       = 3.5
+    docpointer_host_memory_gib      = 4
+    cpm_gpu_memory_gib              = 3
+  }
+
+  assert {
+    condition     = length(base64gzip(local.user_data)) * 3 / 4 < 12288
+    error_message = "Compressed L40S user data must stay under 12 KiB (EC2 limit is 16 KiB)."
+  }
+  assert {
+    condition = (
+      strcontains(local.user_data, "NVIDIA L40S") &&
+      strcontains(local.user_data, "--max-model-len '131072'") &&
+      strcontains(local.user_data, "--kv-cache-memory-bytes '17179869184'") &&
+      strcontains(local.user_data, "--gpu-memory-utilization '0.7'") &&
+      strcontains(local.user_data, "--limit-mm-per-prompt '{\"image\": 8, \"video\": 0}'") &&
+      strcontains(local.user_data, "--memory '4096m' --memory-swap '4096m'")
+    )
+    error_message = "L40S main-agent config renders 131k context, 16 GiB KV cache, vision enabled with 8-image / 0-video limit, and 4 GiB docpointer RAM cap."
+  }
+}
+
+run "rejects_l40s_kv_cache_on_l4" {
+  command = plan
+  variables {
+    size                  = "gpu-l4"
+    executor_kv_cache_gib = 16
+  }
+  expect_failures = [var.executor_kv_cache_gib]
 }
