@@ -59,10 +59,10 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_WAITING = 8
 TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 HEAD_FILE = "span_head.safetensors"
-# Unified recall.py rule for v2-r16-warm (gate "count", top_m 3, extra 0,
-# margin -4.0, budget 600, no widening), calibrated on seed 108 (short + 4-8k)
-# and st-calib. Belongs to the checkpoint named in it, whose files prepare.py
-# pins by SHA-256. Do not tune these here.
+# Unified recall.py rule for v3-r32-warm (gate "count", top_m 3, extra 0,
+# margin -4.0, budget 600, no widening), validated on LT + ST holdouts
+# (97.33% contained / 100% null_correct). Belongs to the checkpoint named in
+# it, whose files prepare.py pins by SHA-256. Do not tune these here.
 #
 # The rule is one literal so that prepare.py can read it without importing
 # this file. Before anything is served it refuses to start unless
@@ -70,7 +70,7 @@ HEAD_FILE = "span_head.safetensors"
 # variables.tf cpm_rule_sha256, a pin reviewed beside cpm_revision: changing
 # the revision or this rule alone fails closed.
 RECALL_RULE: dict[str, str | int | float] = {
-    "checkpoint": "ditto/qwen35-cpm-span:v2-r16-warm",
+    "checkpoint": "ditto/qwen35-cpm-span:v3-r32-warm",
     "top_m": 3,  # proposals per slot
     "extra": 0,  # proposals kept past the count head's n
     "margin": -4.0,  # also keep every proposal whose margin is above this

@@ -919,7 +919,7 @@ def test_terraform_pins_the_cpm_revision_files() -> None:
     assert block
     names = set(re.findall(r'"([\w.-]+)"\s+= "[0-9a-f]{64}"', block.group(1)))
     assert names == set(prepare.SPAN_ADAPTER_FILES)
-    assert 'default     = "v2-r16-warm"' in VARS
+    assert 'default     = "v3-r32-warm"' in VARS
     assert "sha256 = var.cpm_sha256" in MAIN
 
 

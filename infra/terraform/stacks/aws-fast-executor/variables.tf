@@ -39,13 +39,13 @@ variable "enable_fast_executor" {
 }
 
 variable "enable_executor" {
-  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.4-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
+  description = "Run the vLLM Code Mode executor container (about 14.5 GiB on the L4 for v6.5-9B-FP8 with 3 GiB KV cache). Disable when the L4 hosts only embedding/CPM models."
   type        = bool
   default     = true
 }
 
 variable "enable_docpointer_v1" {
-  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v2 + Tools Head v2 alongside Executor v6.4-9B-FP8 on one L4 (gpu-l4)."
+  description = "Serve the retired v1 doc pointer encoders (Qwen3-Embedding-0.6B base and q1-merged query). Keep false when running DocPointer v3 + Tools Head v2 alongside Executor v6.5-9B-FP8 on one L4 (gpu-l4)."
   type        = bool
   default     = false
 }
@@ -153,9 +153,9 @@ variable "executor_model_repository" {
 }
 
 variable "executor_model_revision" {
-  description = "Hippius Hub tag of the executor. v6.4-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT+DPO trained at 12,288 ctx with proactive cross-source fallbacks, dynamic mcp.search_tools discovery, Desearch X filter/broaden discipline, strict Completion Gate JSON, real Ditto harness parity, and zero-loop DPO, quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
+  description = "Hippius Hub tag of the executor. v6.5-fp8: Qwen3.5-9B (Affine-I-9B) merged SFT+DPO trained at 12,288 ctx with 12-class Backroom operator-review parity (60/60), human voice, multimodal grounding, proactive cross-source fallbacks, dynamic mcp.search_tools discovery, strict Completion Gate JSON, and zero-loop DPO, quantized to 128x128 blockwise FP8. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v6.4-fp8"
+  default     = "v6.5-fp8"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
@@ -171,9 +171,9 @@ variable "executor_model_sha256" {
     "config.json"                      = "9e67229ff30f164d9bafc1b66f1dc00b6dcba7a52bd6188d1f61ab259e16af20"
     "generation_config.json"           = "aaed5b26f1cae55c1ceb58fc483c3cd65ee8d386b61daec3d7a9df82432d9205"
     "merges.txt"                       = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
-    "model-00001-of-00003.safetensors" = "90181d4f940b6c9c9bcf1b451f0fc3a73843d477ea1209d8a087e388e607eb84"
-    "model-00002-of-00003.safetensors" = "1200d9a7ba7b4eacca5f9c98e74f549b08e65b290d2dc66ca6fed2441e0b6013"
-    "model-00003-of-00003.safetensors" = "02519c41cc6bc992ee341de42cf64dd536e102f34cbeb6e1acbf2b2e40567e06"
+    "model-00001-of-00003.safetensors" = "b25f1f76e363e2fed57b140e8f7de74a966c8a98ad61fd0cd2b7e08fc55caf3a"
+    "model-00002-of-00003.safetensors" = "2d221ed7439dc34d71c09d738ff7cfa2e2bf90ad1197f0a34c8e2f29905eb165"
+    "model-00003-of-00003.safetensors" = "5db5401c56eac8ab5e3d1ffe6b808486309f8ddd701b7df923a296483b5a04d9"
     "model.safetensors.index.json"     = "8793f2af7f0fcea6cd497fbe9711f6429a4f6c3f86b98350a170176db731def0"
     "preprocessor_config.json"         = "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"
     "processor_config.json"            = "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"
@@ -291,7 +291,7 @@ variable "cpm_repository" {
 variable "cpm_revision" {
   description = "Hippius Hub tag of the CPM span model. files/cpm_server.py's RECALL_* decoding rule was calibrated for this checkpoint; change them together."
   type        = string
-  default     = "v2-r16-warm"
+  default     = "v3-r32-warm"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.cpm_revision))
@@ -303,10 +303,10 @@ variable "cpm_sha256" {
   description = "SHA-256 of every file cpm_server.py loads from cpm_revision. prepare.py refuses a pull that differs, so a re-pushed tag fails closed. Change with cpm_revision."
   type        = map(string)
   default = {
-    "adapter_config.json"       = "bcd6cdeab7a9974f72b77c7dcfb7b4c0577be47c2c4306b970fac8e645cf6d35"
-    "adapter_model.safetensors" = "c5d01297e86924ab395d315223decb38ada4f25f6b7f5f08f1a0d9cd9f108db8"
+    "adapter_config.json"       = "6a27a6676cdfd1e19cc21bb07f20a3212d0fbce9dae818408d521a3d696ae106"
+    "adapter_model.safetensors" = "0db390378a58be870961c62f57ff0371008eb825cb242549931856e4f0a5c939"
     "head_meta.json"            = "9f42820ba40b85e52096fd2e123ccc1307420021992ba0273879dabbe62b7b20"
-    "span_head.safetensors"     = "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7"
+    "span_head.safetensors"     = "ac55410c2a2febcfecc170a138f68752967ab821f05a3ae8edcdec59b01448a9"
   }
 
   validation {
@@ -321,7 +321,7 @@ variable "cpm_sha256" {
 variable "cpm_rule_sha256" {
   description = "SHA-256 (canonical JSON, sorted keys) of files/cpm_server.py's RECALL_RULE, the decoding rule calibrated for cpm_revision. prepare.py refuses to serve unless the deployed server's rule names cpm_repository:cpm_revision and hashes to this value. A literal reviewed beside cpm_revision, never computed from the file: change all three together."
   type        = string
-  default     = "dde3f495ff4ec8ba34be309cc99da1c22542f7148a7fd0e95d6ed3904afa66e2"
+  default     = "6074fa32077ac8d1b54e446f7841bdf0bb9d419bb9c941d44866919e15a6f1ac"
 
   validation {
     condition     = can(regex("^[0-9a-f]{64}$", var.cpm_rule_sha256))
@@ -418,9 +418,9 @@ variable "docpointer_v2_repository" {
 }
 
 variable "docpointer_v2_revision" {
-  description = "Hippius Hub tag of DocPointer v2 (symmetric 0.6B distilled merged)."
+  description = "Hippius Hub tag of DocPointer v3 (symmetric 0.6B distilled merged, served on the stable docpointer-v2 contract)."
   type        = string
-  default     = "v2-0.6b-distill"
+  default     = "v3-0.6b-distill"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.docpointer_v2_revision))
@@ -437,7 +437,7 @@ variable "docpointer_v2_sha256" {
     "config_sentence_transformers.json" = "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961"
     "generation_config.json"            = "28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb"
     "merges.txt"                        = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
-    "model.safetensors"                 = "66b909f43432e23177f3762ccd9a3878d0108c6bb3b0a4a1b5d91984ab4a1a48"
+    "model.safetensors"                 = "4f16f9bd482595e3810437872a9dc135deb9742bb7ab693d337643e48c3b06fd"
     "modules.json"                      = "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
     "tokenizer.json"                    = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
     "tokenizer_config.json"             = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
@@ -551,7 +551,7 @@ locals {
   gpu_budget = {
     usable_gib = var.size == "gpu-l40s" ? 44 : 22
     # Measured peak minus its KV cache: weights, activations, CUDA graphs and
-    # the CUDA context. Executor v6.4-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
+    # the CUDA context. Executor v6.5-9B-FP8 (vLLM v0.32.0, --max-num-seqs 64):
     # 10.29 GiB weights + ~1.18 GiB graphs/activations (14.47 GiB total with
     # 3 GiB KV -> 11.47 GiB fixed, budgeted at 11.6 GiB). Retired tools head v1:
     # 3.1 - 0.5 = 2.6 GiB.
@@ -570,7 +570,7 @@ locals {
 }
 
 variable "executor_gpu_memory_utilization" {
-  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.4-9B-FP8 (14.5 GiB) beside DocPointer v2 0.6B (3.5 GiB) + CPM (3 GiB) on gpu-l4."
+  description = "Executor vLLM --gpu-memory-utilization start guard (fraction of GPU memory that must be free when vLLM boots). KV cache size is pinned separately by executor_kv_cache_gib; 0.65 fits Executor v6.5-9B-FP8 (14.5 GiB) beside DocPointer v3 0.6B (3.5 GiB) + CPM v3 (3 GiB) on gpu-l4."
   type        = number
   default     = 0.65
 
