@@ -126,7 +126,23 @@ const defaultHandler = {
   },
 }
 
-function createOAuthProvider(env: BackroomEnv) {
+const DEFAULT_MCP_RESOURCE = 'https://backroom.dittobench.ai/mcp'
+const OAUTH_PURGE_CURSOR_KEY = 'backroom:oauth-purge-cursor'
+
+function mcpResourceForRequest(request: Request) {
+  const url = new URL(request.url)
+  const isLoopback =
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1' ||
+    url.hostname === '[::1]' ||
+    url.hostname === '::1'
+  if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback)) {
+    return `${url.origin}/mcp`
+  }
+  return DEFAULT_MCP_RESOURCE
+}
+
+function createOAuthProvider(env: BackroomEnv, resource = DEFAULT_MCP_RESOURCE) {
   return new OAuthProvider<BackroomEnv>({
     apiRoute: '/mcp',
     apiHandler: BackroomMcpHandler,
@@ -135,13 +151,12 @@ function createOAuthProvider(env: BackroomEnv) {
     tokenEndpoint: '/token',
     clientRegistrationEndpoint: '/register',
     scopesSupported: discoveryScopes,
+    requiredScopes: discoveryScopes,
     resourceMetadata: {
-      scopes_supported: discoveryScopes,
+      resource,
       bearer_methods_supported: ['header'],
       resource_name: 'SN118 Backroom MCP',
     },
-    allowImplicitFlow: false,
-    allowPlainPKCE: false,
     allowTokenExchangeGrant: false,
     disallowPublicClientRegistration: false,
     clientIdMetadataDocumentEnabled: true,
@@ -178,8 +193,22 @@ function applySecurityHeaders(response: Response, request: Request) {
 export default {
   async fetch(request: Request, env: BackroomEnv, ctx: ExecutionContext) {
     const oauthEnv = cacheOAuthTokenReads(env, request, ctx)
-    const response = await createOAuthProvider(env).fetch(request, oauthEnv, ctx)
-    if (new URL(request.url).pathname === '/mcp' && response.status === 401) {
+    const requestUrl = new URL(request.url)
+    // RFC 9728 serves path-scoped protected-resource metadata at
+    // /.well-known/oauth-protected-resource/mcp in workers-oauth-provider 1.x;
+    // alias the root metadata path to /mcp so clients probing the root still
+    // discover the canonical /mcp resource and advertised scopes.
+    let providerRequest = request
+    if (requestUrl.pathname === '/.well-known/oauth-protected-resource') {
+      const aliased = new URL(request.url)
+      aliased.pathname = '/.well-known/oauth-protected-resource/mcp'
+      providerRequest = new Request(aliased, request)
+    }
+    const response = await createOAuthProvider(
+      env,
+      mcpResourceForRequest(request),
+    ).fetch(providerRequest, oauthEnv, ctx)
+    if (requestUrl.pathname === '/mcp' && response.status === 401) {
       const challenged = new Response(response.body, response)
       const challenge = challenged.headers.get('WWW-Authenticate') ?? 'Bearer'
       if (!challenge.includes('scope=')) {
@@ -197,6 +226,19 @@ export default {
     env: BackroomEnv,
     ctx: ExecutionContext,
   ) {
-    ctx.waitUntil(createOAuthProvider(env).purgeExpiredData(env, { batchSize: 100 }))
+    ctx.waitUntil(
+      (async () => {
+        const cursor = (await env.OAUTH_KV.get(OAUTH_PURGE_CURSOR_KEY)) ?? undefined
+        const result = await createOAuthProvider(env).purgeExpiredData(env, {
+          batchSize: 100,
+          cursor,
+        })
+        if (result.cursor) {
+          await env.OAUTH_KV.put(OAUTH_PURGE_CURSOR_KEY, result.cursor)
+        } else {
+          await env.OAUTH_KV.delete(OAUTH_PURGE_CURSOR_KEY)
+        }
+      })(),
+    )
   },
 } satisfies ExportedHandler<BackroomEnv>

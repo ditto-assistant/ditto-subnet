@@ -106,8 +106,10 @@ function harness() {
     tokenEndpoint: '/token',
     clientRegistrationEndpoint: '/register',
     scopesSupported: FULL,
-    allowImplicitFlow: false,
-    allowPlainPKCE: false,
+    requiredScopes: FULL,
+    resourceMetadata: {
+      resource: `${origin}/mcp`,
+    },
     refreshTokenTTL: 7 * 24 * 60 * 60,
     tokenExchangeCallback: (callback) => mcpTokenExchange(callback, Date.now(), env),
   }
@@ -369,16 +371,27 @@ describe('Backroom MCP OAuth grants (issue #2080)', () => {
     for (const method of ['resources/list', 'resources/read']) expect((await invoke(method)).status).toBe(403)
     expect((await invoke('tools/call', { name: 'record_treasury_settings', arguments: {} })).status).toBe(403)
     expect((await invoke('tools/list', {}, { ...h.env, BACKROOM_ADMIN_EMAILS: '' })).status).toBe(403)
-    const refreshRequest = () => new Request(`${origin}/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId }) })
+    const refreshRequest = (refreshToken: string) => new Request(`${origin}/token`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId }) })
     // Alternating bindings cannot leave a global provider closure with the
-    // previous request's elevated authority. Refusal must use this request.
-    const denied = await worker.fetch(refreshRequest(), { ...h.env, BACKROOM_ADMIN_EMAILS: '' }, h.ctx)
+    // previous request's authority. In workers-oauth-provider 1.x, throwing
+    // invalid_grant from tokenExchangeCallback also revokes the grant outright,
+    // so verify elevated -> denied (which revokes), then a fresh grant with
+    // elevated bindings still succeeds after the denied request.
+    const allowed = await worker.fetch(refreshRequest(tokens.refresh_token), h.env, h.ctx)
+    expect(allowed.status).toBe(200)
+    const rotated = await allowed.json() as { refresh_token: string; scope: string }
+    expect(rotated).toMatchObject({ scope: OBSERVE })
+    const denied = await worker.fetch(refreshRequest(rotated.refresh_token), { ...h.env, BACKROOM_ADMIN_EMAILS: '' }, h.ctx)
     expect(denied.status).toBe(400)
     expect(await denied.json()).toMatchObject({ error: 'invalid_grant' })
-    const allowed = await worker.fetch(refreshRequest(), h.env, h.ctx)
-    expect(allowed.status).toBe(200)
-    expect(await allowed.json()).toMatchObject({ scope: OBSERVE })
+    const afterRevoke = await worker.fetch(refreshRequest(rotated.refresh_token), h.env, h.ctx)
+    expect(afterRevoke.status).toBe(400)
+    expect(await afterRevoke.json()).toMatchObject({ error: 'invalid_grant' })
+    const fresh = await connect(h, clientId, OBSERVE, 'observe')
+    const freshRefresh = await worker.fetch(refreshRequest(fresh.refresh_token), h.env, h.ctx)
+    expect(freshRefresh.status).toBe(200)
+    expect(await freshRefresh.json()).toMatchObject({ scope: OBSERVE })
   })
 
   it('revokes dedicated access/refresh and replaces prior full grants for the same client', async () => {
