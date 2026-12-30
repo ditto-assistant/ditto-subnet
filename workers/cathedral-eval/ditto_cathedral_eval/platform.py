@@ -61,8 +61,11 @@ def parse_lease(body: object) -> IssuedLease:
         raise LeaseInvalid(lease_id, f"{exc.code}: {exc.detail}") from exc
     if policy.digest() != lease.runner_policy_digest:
         raise LeaseInvalid(lease.lease_id, "runner policy digest mismatch")
+    raw_room_input = body.get("room_input_b64")
+    if not isinstance(raw_room_input, str) or not raw_room_input:
+        raise LeaseInvalid(lease.lease_id, "room_input_b64 is not base64 JSON")
     try:
-        room_input = base64.b64decode(str(body.get("room_input_b64")), validate=True)
+        room_input = base64.b64decode(raw_room_input, validate=True)
         room_obj = json.loads(room_input)
     except (ValueError, binascii.Error) as exc:
         raise LeaseInvalid(lease.lease_id, "room_input_b64 is not base64 JSON") from exc

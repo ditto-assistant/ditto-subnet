@@ -32,11 +32,16 @@ _RETRYABLE_STATUS: Final = frozenset({502, 503, 504})
 _GET_ATTEMPTS: Final = 4
 _MAX_EVIDENCE_PAGES: Final = 10_000
 _ID: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_EXEC_POST_PATH: Final = re.compile(r"^/v1/sandboxes/[^/]+/execs$")
 _USER_AGENT: Final = "ditto-cathedral-eval/1.0"
 
 
 class CathedralError(Exception):
     """Cathedral, the transport, or the room failed. Never the miner's fault."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class CathedralExecFailed(CathedralError):
@@ -218,14 +223,18 @@ class CathedralClient:
             headers["Idempotency-Key"] = idempotency
         if content is not None:
             headers["Content-Type"] = "application/octet-stream"
-        # Reads and the idempotent create are retried, so a lost create answer
-        # cannot strand a paid room without its id for cleanup.
+        route = path.split("?")[0]
+        # Reads and idempotent create/exec writes are retried so a lost answer
+        # or transient gateway error cannot strand a paid room or abort a run.
         attempts = (
             _GET_ATTEMPTS
-            if method == "GET" or (method == "POST" and path == "/v1/sandboxes")
+            if method == "GET"
+            or (
+                method == "POST"
+                and (route == "/v1/sandboxes" or _EXEC_POST_PATH.fullmatch(route))
+            )
             else 1
         )
-        route = path.split("?")[0]
         response: httpx.Response | None = None
         for attempt in range(1, attempts + 1):
             try:
@@ -252,7 +261,8 @@ class CathedralClient:
         assert response is not None
         if response.status_code >= 300:
             raise CathedralError(
-                f"{method} {route} answered HTTP {response.status_code}"
+                f"{method} {route} answered HTTP {response.status_code}",
+                status_code=response.status_code,
             )
         return response
 
@@ -321,8 +331,16 @@ class CathedralClient:
             await self._sleep(self._poll_interval)
 
     async def put_file(
-        self, sandbox_id: str, path: str, content: bytes, *, key: str, mode: str = "600"
+        self,
+        sandbox_id: str,
+        path: str,
+        content: bytes,
+        *,
+        key: str,
+        mode: str = "384",
     ) -> None:
+        # Cathedral validates `mode` as decimal 0..0o777 (511) and formats it
+        # back to octal on the hotel bridge, so mode 0o600 is sent as "384".
         await self._call(
             "PUT",
             f"/v1/sandboxes/{sandbox_id}/files?mode={mode}&path={quote(path, safe='')}",
@@ -390,14 +408,19 @@ class CathedralClient:
                     await self._call("DELETE", path, idempotency=key)
                     accepted = True
                 except CathedralError as error:
-                    logger.warning(
-                        "cathedral room %s delete failed: %s", sandbox_id, error
-                    )
+                    if error.status_code == 404:
+                        accepted = True
+                    else:
+                        logger.warning(
+                            "cathedral room %s delete failed: %s", sandbox_id, error
+                        )
             try:
                 response = await self._call("GET", path, timeout=30.0)
                 if self._json(response, "room state").get("state") == "deleted":
                     return True
             except CathedralError as error:
+                if error.status_code == 404:
+                    return True
                 logger.warning(
                     "cathedral room %s state check failed: %s", sandbox_id, error
                 )
