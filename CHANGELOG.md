@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.600.1 (2026-12-30)
+
+### Bug Fixes
+
+- **dittobench**: Resolve coding-rust /opt/rustc symlink from rustc sysroot
+  ([#4069](https://github.com/ditto-assistant/ditto-subnet/pull/4069),
+  [`154e65f`](https://github.com/ditto-assistant/ditto-subnet/commit/154e65f25eb9b761225210a2fd6a1c70bfdaee7d))
+
+### Chores
+
+- **deps**: Upgrade backroom workers-oauth-provider to 1.5.0
+  ([#4067](https://github.com/ditto-assistant/ditto-subnet/pull/4067),
+  [`dc35e4c`](https://github.com/ditto-assistant/ditto-subnet/commit/dc35e4caf79607003279e7c0beff4558250e5b80))
+
+- **deps**: Upgrade coding, router, and unified starter kits to axum 0.8 and sha2 0.11
+  ([#4068](https://github.com/ditto-assistant/ditto-subnet/pull/4068),
+  [`e8616f3`](https://github.com/ditto-assistant/ditto-subnet/commit/e8616f3dff896d32c18b2ca66d923305a12dbc10))
+
+
 ## v0.600.0 (2026-12-30)
 
 ### Chores
