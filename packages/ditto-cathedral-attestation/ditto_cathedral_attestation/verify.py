@@ -38,6 +38,7 @@ from .statement import (
 
 BINDING_SCHEMA: Final = "cathedral_sealed_hotel_binding_v1"
 RECEIPT_SCHEMA: Final = "cathedral_sealed_hotel_receipt_v1"
+MAX_DELETE_RECEIPTS: Final = 5
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,30 @@ def _guest_receipts(
     return out
 
 
+def _check_cathedral_receipts(evidence: Mapping[str, Any]) -> None:
+    """Validate structural closure of ``cathedral_receipts`` when present.
+
+    Cryptographic integrity rests on the AMD SEV-SNP chip-rooted
+    ``guest_receipts`` chain (``RunnerPolicy`` does not pin Cathedral's
+    control-plane signing key). When the platform log ``cathedral_receipts`` is
+    included in ``evidence``, verify that it is structurally well-formed and
+    records ``sandbox.delete``.
+    """
+    if "cathedral_receipts" not in evidence:
+        return
+    cathedral = evidence.get("cathedral_receipts")
+    if not isinstance(cathedral, Mapping):
+        raise VerificationError("receipt_shape_rejected", "cathedral_receipts invalid")
+    entries = cathedral.get("receipts")
+    if not isinstance(entries, list) or not any(
+        isinstance(entry, Mapping) and entry.get("action") == "sandbox.delete"
+        for entry in entries
+    ):
+        raise VerificationError(
+            "receipt_shape_rejected", "cathedral_receipts missing sandbox.delete"
+        )
+
+
 def _check_shape(
     receipts: list[_Receipt],
     policy: RunnerPolicy,
@@ -152,14 +177,46 @@ def _check_shape(
     sandbox_ids = {r.statement.get("sandbox_id") for r in receipts}
     if len(sandbox_ids) != 1:
         raise VerificationError("receipt_shape_rejected", "receipts span rooms")
-    # create, file_put, exec, file_get x2, delete x1..2 (a retried delete).
-    expected = ["create", "file_put", "exec", "file_get", "file_get"]
-    tail = actions[len(expected) :]
-    if actions[: len(expected)] != expected or not tail or set(tail) != {"delete"}:
+    # create, file_put, [optional exec_start], exec, file_get x2, delete x1..5.
+    expected_without_start = ["create", "file_put", "exec", "file_get", "file_get"]
+    expected_with_start = [
+        "create",
+        "file_put",
+        "exec_start",
+        "exec",
+        "file_get",
+        "file_get",
+    ]
+    if actions[: len(expected_with_start)] == expected_with_start:
+        has_exec_start = True
+        prefix_len = len(expected_with_start)
+    elif actions[: len(expected_without_start)] == expected_without_start:
+        has_exec_start = False
+        prefix_len = len(expected_without_start)
+    else:
         raise VerificationError("receipt_shape_rejected", f"actions {actions}")
-    if len(tail) > 2:
+    tail = actions[prefix_len:]
+    if not tail or set(tail) != {"delete"}:
+        raise VerificationError("receipt_shape_rejected", f"actions {actions}")
+    if len(tail) > MAX_DELETE_RECEIPTS:
         raise VerificationError("receipt_shape_rejected", "too many deletes")
-    create, put, run, get_a, get_b = (r.statement for r in receipts[:5])
+    create = receipts[0].statement
+    put = receipts[1].statement
+    if has_exec_start:
+        exec_start: Mapping[str, Any] | None = receipts[2].statement
+        run = receipts[3].statement
+        get_a = receipts[4].statement
+        get_b = receipts[5].statement
+        ok_200_receipts = (receipts[1], receipts[3], receipts[4], receipts[5])
+    else:
+        exec_start = None
+        run = receipts[2].statement
+        get_a = receipts[3].statement
+        get_b = receipts[4].statement
+        ok_200_receipts = (receipts[1], receipts[2], receipts[3], receipts[4])
+    create_status = create.get("status")
+    if type(create_status) is not int or not 200 <= create_status < 300:
+        raise VerificationError("receipt_shape_rejected", "create failed")
     want_image = "sha256:" + policy.room_image_digest.removeprefix("sha256:")
     if create.get("image_digest") != want_image:
         raise VerificationError(
@@ -169,8 +226,31 @@ def _check_shape(
         raise VerificationError("receipt_shape_rejected", "file_put path")
     if put.get("customer_request_sha256") != lease_bundle_sha:
         raise VerificationError("lease_mismatch", "lease bundle hash")
-    if run.get("command_sha256") != policy.room_command_sha256():
+    want_cmd = policy.room_command_sha256()
+    if run.get("command_sha256") != want_cmd:
         raise VerificationError("command_mismatch", str(run.get("command_sha256")))
+    if exec_start is not None:
+        start_status = exec_start.get("status")
+        if type(start_status) is not int or not 200 <= start_status < 300:
+            raise VerificationError("receipt_shape_rejected", "exec_start failed")
+        start_cmd = exec_start.get("command_sha256")
+        if start_cmd is not None and start_cmd != want_cmd:
+            raise VerificationError("command_mismatch", str(start_cmd))
+        start_exec_id = exec_start.get("exec_id")
+        run_exec_id = run.get("exec_id")
+        if start_exec_id is not None:
+            if not isinstance(start_exec_id, str) or not start_exec_id:
+                raise VerificationError(
+                    "receipt_shape_rejected", "exec_start exec_id invalid"
+                )
+            if start_exec_id != run_exec_id:
+                raise VerificationError(
+                    "receipt_shape_rejected", "exec_start exec_id mismatch"
+                )
+        if start_cmd is None and start_exec_id is None:
+            raise VerificationError(
+                "receipt_shape_rejected", "exec_start not bound to exec"
+            )
     gets = {
         _target_path(get_a.get("target")): get_a,
         _target_path(get_b.get("target")): get_b,
@@ -181,7 +261,7 @@ def _check_shape(
         raise VerificationError("output_hash_mismatch", "statement bytes")
     if gets[PER_CASE_PATH].get("result_sha256") != per_case_sha:
         raise VerificationError("output_hash_mismatch", "per-case bytes")
-    for r in receipts[1:5]:
+    for r in ok_200_receipts:
         if r.statement.get("status") != 200:
             raise VerificationError("receipt_shape_rejected", "non-200 room action")
     final = receipts[-1].statement.get("status")
@@ -249,6 +329,7 @@ def verify_bundle(
     statement = parse_statement(statement_raw)
 
     # Step 6: exact receipt shape and content.
+    _check_cathedral_receipts(evidence)
     _check_shape(
         receipts,
         policy,

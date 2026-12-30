@@ -47,11 +47,23 @@ PINNED_ROOM_IMAGE_DIGEST: Final = (
 )
 
 # Cathedral sealed-hotel guest measurements we accept (48-byte launch digest,
-# lowercase hex). Shadow pin: the measurement bound in build receipt 16.
+# lowercase hex). Shadow pins from committed production proof receipts:
+# - c46-sealed-2: docs/cathedral-proof/01-0656fea4.json & 16-736d566.json
+#   (AMD Genoa, SNP SVN 28)
+# - nc-sealed-3: docs/cathedral-proof/13-d0c20a70.json
+#   (AMD Genoa, SNP SVN 27 in that Nov 19 proof run)
+# Before `enforce` cutover, confirm the full dedicated-hotel measurement list
+# (including nc-sealed-2 and any new hosts) against Cathedral's signed list,
+# agree the production PINNED_TCB_FLOOR against AMD SEV-SNP bulletins, and pin
+# exact PINNED_RUNNER_IMAGES / PINNED_SCORER_IMAGES digests below.
 PINNED_MEASUREMENTS: Final[frozenset[str]] = frozenset(
     {
+        # c46-sealed-2 (docs/cathedral-proof/01-0656fea4.json, 16-736d566.json)
         "0ddab9e82891d5384eda9f3835de1f2e41b2674bf613865a6235fddefaf3d86c"
         "9b10da13bebf008efcfcaad54a50efe4",
+        # nc-sealed-3 (docs/cathedral-proof/13-d0c20a70.json)
+        "4a621219e56a8fa7c4bba3d50afc4b5a008eaeeadf974c01ad7a9ca3ef53a564"
+        "e973a42c60b93a8d6eaf105212e0e074",
     }
 )
 

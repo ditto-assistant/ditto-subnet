@@ -702,3 +702,29 @@ def test_parse_lease_rejects_missing_or_non_string_room_input_b64(
     body["room_input_b64"] = bad_room_input
     with pytest.raises(LeaseInvalid, match="room_input_b64"):
         parse_lease(body)
+
+
+def test_per_case_max_bytes_fits_under_result_max_bytes_after_base64() -> None:
+    from ditto_cathedral_eval.runner import (
+        PER_CASE_MAX_BYTES,
+        RESULT_MAX_BYTES,
+        STATEMENT_MAX_BYTES,
+    )
+
+    per_case_b64 = ((PER_CASE_MAX_BYTES + 2) // 3) * 4
+    statement_b64 = ((STATEMENT_MAX_BYTES + 2) // 3) * 4
+    # Leave >= 1 MiB for evidence JSON + wrapper fields under Platform's 8 MiB cap.
+    assert per_case_b64 + statement_b64 + (1 << 20) <= RESULT_MAX_BYTES
+
+
+async def test_oversized_result_bundle_fails_as_room_output_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ditto_cathedral_eval import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "RESULT_MAX_BYTES", 1024)
+    world = World()
+    await _run(world)
+    assert world.results == []
+    assert [f["code"] for f in world.failures] == ["room_output_invalid"]
+    assert "cap 1024" in world.failures[0]["detail"]

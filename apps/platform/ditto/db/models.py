@@ -18532,6 +18532,30 @@ class CathedralEvalLease(Base):
     )
 
 
+class CathedralEvalLeaseRequeue(Base):
+    """Audit log of manual operator requeues for failed/expired Cathedral leases."""
+
+    __tablename__ = "cathedral_eval_lease_requeues"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    lease_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_status: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["lease_id"], ["cathedral_eval_leases.lease_id"], ondelete="CASCADE"
+        ),
+        Index("cathedral_eval_lease_requeues_agent_idx", "agent_id", "created_at"),
+    )
+
+
 class CathedralEvalAttestation(Base):
     """One submitted bundle, stored verbatim with Platform's verdict.
 

@@ -55,8 +55,11 @@ from ditto.api_models.cathedral_eval import (
     CathedralEvalSettingsUpdate,
     CathedralEvalSettingsValues,
     CathedralEvalSettingsView,
+    CathedralLeaseRequeueRequest,
+    CathedralLeaseRequeueResponse,
     CathedralShadowDiffRow,
     CathedralShadowSummary,
+    lease_requeue_confirmation,
     settings_confirmation,
 )
 from ditto.api_models.ticket_status import (
@@ -69,6 +72,7 @@ from ditto.db.models import (
     BenchmarkDataset,
     CathedralEvalAttestation,
     CathedralEvalLease,
+    CathedralEvalLeaseRequeue,
     CathedralEvalSettings,
     CathedralEvalSettingsAudit,
     CathedralEvalValidatorVerdict,
@@ -110,6 +114,8 @@ LEDGER_REFS_MAX: Final = 64
 HEARTBEAT_FRESHNESS: Final = timedelta(minutes=15)
 """Median of three keeps its meaning: three rooms, three seeds (design §7)."""
 ACTIVE_STATUSES: Final = ("issued", "running")
+REQUEUEABLE_STATUSES: Final = ("infra_failed", "expired")
+MAX_REPLICATE_INDEX: Final = 15
 LEASE_LOCK_KEY: Final = "ditto:cathedral-eval-lease:v1"
 RUNNER_PREFIX: Final = "cathedral-runner:"
 ROOM_INPUT_SCHEMA: Final = "ditto.sn118.cathedral_room_input.v1"
@@ -389,6 +395,7 @@ async def _shadow_candidate(
             CathedralEvalLease.agent_id == ValidatorTicket.agent_id,
             CathedralEvalLease.bench_version == ValidatorTicket.bench_version,
             CathedralEvalLease.purpose == "shadow",
+            CathedralEvalLease.status != "requeued",
         )
         .exists()
     )
@@ -469,10 +476,25 @@ async def _replicates_used(
                 CathedralEvalLease.agent_id == agent_id,
                 CathedralEvalLease.bench_version == bench_version,
                 CathedralEvalLease.purpose.in_(("canary", "cutover")),
+                CathedralEvalLease.status != "requeued",
             )
         )
         or 0
     )
+
+
+async def _next_replicate(
+    session: AsyncSession, agent_id: UUID, bench_version: int
+) -> int:
+    """Next unused replicate index (including requeued leases so seeds stay fresh)."""
+    highest = await session.scalar(
+        select(func.max(CathedralEvalLease.replicate)).where(
+            CathedralEvalLease.agent_id == agent_id,
+            CathedralEvalLease.bench_version == bench_version,
+            CathedralEvalLease.purpose.in_(("canary", "cutover")),
+        )
+    )
+    return 0 if highest is None else int(highest) + 1
 
 
 async def _replicate_candidate(
@@ -518,15 +540,20 @@ async def _replicate_candidate(
         )
         if (
             bench_version is None
-            and purpose == "cutover"
+            and purpose in ("canary", "cutover")
             and agent.status == AgentStatus.EVALUATING
         ):
+            # Newly uploaded EVALUATING agents explicitly named in canary_agent_ids
+            # have no prior validator Score row yet; lease them on active_bench_version.
             bench_version = await active_bench_version(session)
         if bench_version is None:
             continue
         bv = int(bench_version)
         used = await _replicates_used(session, agent_id, bv)
         if used >= replicates_needed:
+            continue
+        next_rep = await _next_replicate(session, agent_id, bv)
+        if next_rep > MAX_REPLICATE_INDEX:
             continue
         ok_season, season = await _season_for(bv)
         if not ok_season:
@@ -543,13 +570,13 @@ async def _replicate_candidate(
             screened_image_sha256=agent.screened_image_sha256,
             screened_image_upload_id=agent.screened_image_upload_id,
             bench_version=bv,
-            seed=replicate_seed(agent_id, bv, used),
+            seed=replicate_seed(agent_id, bv, next_rep),
             seed_scope="agent",
             dataset_sha256=dataset_sha256,
             season_id=season,
             slice_sha256=None,
             purpose=purpose,
-            replicate=used,
+            replicate=next_rep,
             weight_eligible=True,
         )
 
@@ -570,6 +597,7 @@ async def _replicate_candidate(
             CathedralEvalLease.agent_id == Agent.agent_id,
             CathedralEvalLease.bench_version == active_bv,
             CathedralEvalLease.purpose.in_(("canary", "cutover")),
+            CathedralEvalLease.status != "requeued",
         )
         .correlate(Agent)
         .scalar_subquery()
@@ -598,6 +626,9 @@ async def _replicate_candidate(
         used = int(row.used or 0)
         if used >= replicates_needed:
             continue
+        next_rep = await _next_replicate(session, row.agent_id, active_bv)
+        if next_rep > MAX_REPLICATE_INDEX:
+            continue
         dataset_sha256 = await session.scalar(
             select(BenchmarkDataset.sha256).where(
                 BenchmarkDataset.agent_id == row.agent_id,
@@ -610,13 +641,13 @@ async def _replicate_candidate(
             screened_image_sha256=row.screened_image_sha256,
             screened_image_upload_id=row.screened_image_upload_id,
             bench_version=active_bv,
-            seed=replicate_seed(row.agent_id, active_bv, used),
+            seed=replicate_seed(row.agent_id, active_bv, next_rep),
             seed_scope="agent",
             dataset_sha256=dataset_sha256,
             season_id=season,
             slice_sha256=None,
             purpose="cutover",
-            replicate=used,
+            replicate=next_rep,
             weight_eligible=True,
         )
     return None
@@ -827,6 +858,7 @@ async def issue_lease(
                     CathedralEvalLease.agent_id == candidate.agent_id,
                     CathedralEvalLease.bench_version == candidate.bench_version,
                     CathedralEvalLease.purpose == "shadow",
+                    CathedralEvalLease.status != "requeued",
                 )
             )
         )
@@ -840,7 +872,14 @@ async def issue_lease(
         used = await _replicates_used(
             session, candidate.agent_id, candidate.bench_version
         )
-        if used >= replicates_needed or used != candidate.replicate:
+        next_rep = await _next_replicate(
+            session, candidate.agent_id, candidate.bench_version
+        )
+        if (
+            used >= replicates_needed
+            or next_rep != candidate.replicate
+            or next_rep > MAX_REPLICATE_INDEX
+        ):
             return None
     issued_at = int(now.timestamp())
     lease = CathedralEvalLease(
@@ -1157,6 +1196,80 @@ async def record_failure(
     lease.updated_at = now
     lease.finished_at = now
     return lease
+
+
+async def requeue_lease(
+    session: AsyncSession,
+    *,
+    lease_id: str,
+    payload: CathedralLeaseRequeueRequest,
+    now: datetime,
+) -> CathedralLeaseRequeueResponse:
+    """Explicitly release an ``infra_failed`` or ``expired`` lease slot.
+
+    Manual operator action only (never automatic): preserves the original lease
+    row as ``requeued`` and writes an immutable audit row so a fresh lease with
+    a new replicate index and seed can be issued on the next worker poll.
+    """
+    expected = lease_requeue_confirmation(lease_id)
+    if payload.confirmation != expected:
+        raise HTTPException(422, f"confirmation must be exactly {expected!r}")
+    lease = await session.scalar(
+        select(CathedralEvalLease)
+        .where(CathedralEvalLease.lease_id == lease_id)
+        .with_for_update()
+    )
+    if lease is None:
+        raise HTTPException(404, "unknown Cathedral eval lease")
+    if lease.status not in REQUEUEABLE_STATUSES:
+        raise HTTPException(
+            409,
+            (
+                f"lease is {lease.status}; only infra_failed or expired leases "
+                "can be requeued"
+            ),
+        )
+    has_attestation = await session.scalar(
+        select(exists().where(CathedralEvalAttestation.lease_id == lease_id))
+    )
+    if has_attestation:
+        raise HTTPException(
+            409, "lease already has a recorded attestation and cannot be requeued"
+        )
+    previous_status = lease.status
+    lease.status = "requeued"
+    lease.updated_at = now
+    session.add(
+        CathedralEvalLeaseRequeue(
+            lease_id=lease.lease_id,
+            agent_id=lease.agent_id,
+            bench_version=lease.bench_version,
+            previous_status=previous_status,
+            actor=payload.actor,
+            reason=payload.reason,
+            created_at=now,
+        )
+    )
+    await session.flush()
+    logger.warning(
+        "cathedral eval lease %s requeued by %s (agent=%s v%d prev=%s): %s",
+        lease.lease_id,
+        payload.actor,
+        lease.agent_id,
+        lease.bench_version,
+        previous_status,
+        payload.reason,
+    )
+    return CathedralLeaseRequeueResponse(
+        lease_id=lease.lease_id,
+        agent_id=lease.agent_id,
+        bench_version=lease.bench_version,
+        previous_status=previous_status,  # type: ignore[arg-type]
+        lease_status="requeued",
+        actor=payload.actor,
+        reason=payload.reason,
+        requeued_at=now,
+    )
 
 
 # ─── Reads ───────────────────────────────────────────────────────────────────

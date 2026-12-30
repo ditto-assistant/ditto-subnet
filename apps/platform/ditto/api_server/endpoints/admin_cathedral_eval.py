@@ -29,6 +29,8 @@ from ditto.api_models.cathedral_eval import (
     CathedralEvalSettingsUpdate,
     CathedralEvalSettingsView,
     CathedralLeasePage,
+    CathedralLeaseRequeueRequest,
+    CathedralLeaseRequeueResponse,
     CathedralLeaseRow,
     CathedralShadowDiffs,
     CathedralValidatorVerdictRow,
@@ -49,6 +51,7 @@ from ditto.db.models import (
 router = APIRouter(prefix="/admin/cathedral-eval", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
+LeaseIdPath = Annotated[str, Path(pattern=r"^cel_[0-9a-f]{32}$")]
 LimitQuery = Annotated[int, Query(ge=1, le=200)]
 OffsetQuery = Annotated[int, Query(ge=0, le=100_000)]
 
@@ -351,6 +354,7 @@ async def list_leases(
         "rejected",
         "infra_failed",
         "expired",
+        "requeued",
     ]
     | None = None,
     agent_id: UUID | None = None,
@@ -400,3 +404,31 @@ async def list_leases(
         limit=limit,
         offset=offset,
     )
+
+
+@router.post(
+    "/leases/{lease_id}/requeue",
+    response_model=CathedralLeaseRequeueResponse,
+    responses={
+        404: {"description": "Unknown Cathedral eval lease."},
+        409: {"description": "Lease is not requeueable or already has an attestation."},
+        422: {"description": "Confirmation phrase mismatch or invalid request."},
+    },
+)
+async def requeue_lease(
+    lease_id: LeaseIdPath,
+    payload: CathedralLeaseRequeueRequest,
+    request: Request,
+    response: Response,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> CathedralLeaseRequeueResponse:
+    """Manually release an ``infra_failed`` or ``expired`` lease slot."""
+    response.headers["Cache-Control"] = "no-store"
+    async with session.begin():
+        return await lane.requeue_lease(
+            session,
+            lease_id=lease_id,
+            payload=payload,
+            now=lane.cathedral_now(request),
+        )

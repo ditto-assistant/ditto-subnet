@@ -336,3 +336,154 @@ def test_failed_then_retried_delete_accepted() -> None:
 
 def test_binding_without_hotel_rejected() -> None:
     _reject("binding_mismatch", build_scenario(hotel=FakeCathedral(hotel_name=None)))
+
+
+def test_optional_exec_start_bound_to_exec_is_accepted() -> None:
+    def with_exec_start(r: list[dict[str, Any]]) -> None:
+        r[2]["exec_id"] = "ex-native-1"
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "exec_id": "ex-native-1",
+                "command_sha256": r[2]["command_sha256"],
+                "status": 202,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    verdict = _verify(build_scenario(receipts_edit=with_exec_start))
+    assert verdict.receipt_count == 7
+
+
+def test_exec_start_bound_only_by_exec_id_is_accepted() -> None:
+    def with_exec_id_only(r: list[dict[str, Any]]) -> None:
+        r[2]["exec_id"] = "ex-native-2"
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "exec_id": "ex-native-2",
+                "status": 200,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    verdict = _verify(build_scenario(receipts_edit=with_exec_id_only))
+    assert verdict.receipt_count == 7
+
+
+def test_exec_start_wrong_command_hash_rejected() -> None:
+    def bad_cmd(r: list[dict[str, Any]]) -> None:
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "command_sha256": "00" * 32,
+                "status": 202,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    _reject("command_mismatch", build_scenario(receipts_edit=bad_cmd))
+
+
+def test_exec_start_mismatched_exec_id_rejected() -> None:
+    def bad_id(r: list[dict[str, Any]]) -> None:
+        r[2]["exec_id"] = "ex-real"
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "exec_id": "ex-other",
+                "command_sha256": r[2]["command_sha256"],
+                "status": 202,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=bad_id))
+
+
+def test_exec_start_without_binding_fields_rejected() -> None:
+    def unbound(r: list[dict[str, Any]]) -> None:
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "status": 202,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=unbound))
+
+
+def test_exec_start_non_2xx_rejected() -> None:
+    def failed_start(r: list[dict[str, Any]]) -> None:
+        r.insert(
+            2,
+            {
+                "action": "exec_start",
+                "target": "POST /v1/sandboxes/sbx_test/execs",
+                "command_sha256": r[2]["command_sha256"],
+                "status": 500,
+                "issued_at": T0 + 25,
+            },
+        )
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=failed_start))
+
+
+def test_bounded_delete_retries_up_to_five_accepted_six_rejected() -> None:
+    def five_deletes(r: list[dict[str, Any]]) -> None:
+        for _ in range(4):
+            r.insert(len(r) - 1, dict(r[-1], status=502))
+
+    verdict = _verify(build_scenario(receipts_edit=five_deletes))
+    assert verdict.receipt_count == 10
+
+    def six_deletes(r: list[dict[str, Any]]) -> None:
+        for _ in range(5):
+            r.insert(len(r) - 1, dict(r[-1], status=502))
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=six_deletes))
+
+
+def test_create_status_2xx_accepted_and_non_2xx_rejected() -> None:
+    def create_202(r: list[dict[str, Any]]) -> None:
+        r[0]["status"] = 202
+
+    _verify(build_scenario(receipts_edit=create_202))
+
+    def create_500(r: list[dict[str, Any]]) -> None:
+        r[0]["status"] = 500
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=create_500))
+
+
+def test_cathedral_receipts_checked_when_present() -> None:
+    s = build_scenario()
+    b_ok = tampered(s.bundle)
+    b_ok["evidence"]["cathedral_receipts"] = {
+        "receipts": [
+            {"n": 1, "action": "sandbox.create"},
+            {"n": 2, "action": "sandbox.delete"},
+        ]
+    }
+    _verify(s, b_ok)
+
+    b_open = tampered(s.bundle)
+    b_open["evidence"]["cathedral_receipts"] = {
+        "receipts": [{"n": 1, "action": "sandbox.create"}]
+    }
+    _reject("receipt_shape_rejected", s, b_open)
+
+    b_bad = tampered(s.bundle)
+    b_bad["evidence"]["cathedral_receipts"] = "not-a-dict"
+    _reject("receipt_shape_rejected", s, b_bad)

@@ -25,7 +25,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CathedralEvalMode = Literal["off", "shadow", "canary", "cutover"]
 CathedralLeaseStatus = Literal[
-    "issued", "running", "submitted", "verified", "rejected", "infra_failed", "expired"
+    "issued",
+    "running",
+    "submitted",
+    "verified",
+    "rejected",
+    "infra_failed",
+    "expired",
+    "requeued",
 ]
 CathedralLeasePurpose = Literal["shadow", "canary", "cutover"]
 CathedralVerdict = Literal["verified", "rejected"]
@@ -36,6 +43,9 @@ CATHEDRAL_VERIFIER_PROTOCOL: Final = 38
 DEFAULT_SCORE_DIFF_Z: Final = 1.64
 #: Ingest cap for one result body. Bundles are ~0.3-2 MB (design §4).
 RESULT_MAX_BYTES: Final = 8 * 1024 * 1024
+#: Max raw per_case.jsonl bytes the worker reads so base64 (~6.67 MiB) +
+#: statement_b64 + evidence always fit under ``RESULT_MAX_BYTES``.
+PER_CASE_MAX_BYTES: Final = 5 * 1024 * 1024
 VERDICTS_MAX_ITEMS: Final = 200
 VERDICTS_MAX_BYTES: Final = 256 * 1024
 FEED_MAX_LIMIT: Final = 100
@@ -112,6 +122,40 @@ class CathedralEvalSettingsUpdate(BaseModel):
 def settings_confirmation(mode: str) -> str:
     """The exact phrase a settings write must carry."""
     return f"APPLY CATHEDRAL EVAL {mode.upper()}"
+
+
+def lease_requeue_confirmation(lease_id: str) -> str:
+    """The exact phrase a manual lease requeue must carry."""
+    return f"REQUEUE CATHEDRAL LEASE {lease_id}"
+
+
+class CathedralLeaseRequeueRequest(BaseModel):
+    """Explicit operator action to release a failed/expired lease slot."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=320)]
+    confirmation: Annotated[str, Field(min_length=1, max_length=128)]
+
+    @field_validator("reason", "actor")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be blank")
+        return stripped
+
+
+class CathedralLeaseRequeueResponse(BaseModel):
+    lease_id: str
+    agent_id: UUID
+    bench_version: int
+    previous_status: Literal["infra_failed", "expired"]
+    lease_status: Literal["requeued"]
+    actor: str
+    reason: str
+    requeued_at: datetime
 
 
 class CathedralEvalSettingsAuditRow(BaseModel):

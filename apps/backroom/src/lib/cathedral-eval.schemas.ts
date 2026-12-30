@@ -18,6 +18,7 @@ const leaseStatus = z.enum([
   'rejected',
   'infra_failed',
   'expired',
+  'requeued',
 ])
 const purpose = z.enum(['shadow', 'canary', 'cutover'])
 
