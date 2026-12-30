@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.600.0 (2026-12-30)
+
+### Chores
+
+- **deps-dev**: Upgrade dashboard vitest to 5.1.2
+  ([#4066](https://github.com/ditto-assistant/ditto-subnet/pull/4066),
+  [`de1d773`](https://github.com/ditto-assistant/ditto-subnet/commit/de1d773e1313f6ee03e3fdc56ef9b902c16d30e6))
+
+### Features
+
+- **infra**: Serve Executor v6.5-9B-FP8, DocPointer v3, and CPM v3 on aws-fast-executor
+  ([#4064](https://github.com/ditto-assistant/ditto-subnet/pull/4064),
+  [`8dcf649`](https://github.com/ditto-assistant/ditto-subnet/commit/8dcf649da1faa61b50a31443baee2ef7fdb04bff))
+
+- **infra**: Upgrade aws-fast-executor to L40S with 131k context and vision
+  ([#4065](https://github.com/ditto-assistant/ditto-subnet/pull/4065),
+  [`2881432`](https://github.com/ditto-assistant/ditto-subnet/commit/28814322d8127d226927efe080bfe6c33c788884))
+
+
 ## v0.599.0 (2026-12-28)
 
 ### Features
