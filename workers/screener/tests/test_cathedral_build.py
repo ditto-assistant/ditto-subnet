@@ -428,7 +428,7 @@ def test_cathedral_config_defaults_and_validation(
     monkeypatch.setenv("SCREENER_BUILD_BACKEND", "cathedral")
     monkeypatch.setenv("SCREENER_CATHEDRAL_API_KEY_FILE", "/run/secrets/cathedral")
     cfg = parse_screener_config_from_env()
-    assert cfg.cathedral_api_url == "https://api.polaris.computer"
+    assert cfg.cathedral_api_url == "https://cathedral.computer"
     assert cfg.cathedral_template == "sealed-4x8"
     assert cfg.cathedral_builder_image == "docker:27-dind"
     assert cfg.cathedral_build_memory == "7g"

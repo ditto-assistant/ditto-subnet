@@ -385,7 +385,7 @@ def test_config_defaults_and_private_key_file(tmp_path: Path) -> None:
     config = load_config(_env(tmp_path))
     assert config.max_rooms == 1
     assert config.tenancy == "dedicated"
-    assert config.cathedral_api_url == "https://api.polaris.computer"
+    assert config.cathedral_api_url == "https://cathedral.computer"
     assert "value" not in repr(config)
 
 
@@ -527,10 +527,10 @@ async def test_cathedral_team_header_sent_when_configured_and_validated(
     with pytest.raises(ConfigError, match="CATHEDRAL_TEAM_ID"):
         load_config({**base_env, "CATHEDRAL_TEAM_ID": "omni-aura"})
 
-    # CATHEDRAL_EVAL_MAX_ROOMS accepts up to 32 concurrent rooms and rejects 33.
-    assert load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "32"}).max_rooms == 32
+    # CATHEDRAL_EVAL_MAX_ROOMS accepts up to 64 concurrent rooms and rejects 65.
+    assert load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "64"}).max_rooms == 64
     with pytest.raises(ConfigError, match="CATHEDRAL_EVAL_MAX_ROOMS"):
-        load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "33"})
+        load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "65"})
 
 
 async def test_put_file_sends_decimal_384_for_octal_0600() -> None:

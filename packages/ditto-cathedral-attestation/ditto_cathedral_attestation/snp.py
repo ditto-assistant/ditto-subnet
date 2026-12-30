@@ -36,24 +36,41 @@ SIGNED_BODY_END = 0x2A0
 SIG_ALGO_ECDSA_P384_SHA384 = 1
 POLICY_DEBUG_BIT = 1 << 19
 POLICY_MIGRATE_MA_BIT = 1 << 18
+CPUID_FAMILY_MILAN_GENOA = 0x19
+CPUID_FAMILY_TURIN = 0x1A
 
 
 @dataclass(frozen=True, order=True)
 class TcbVersion:
-    """Genoa TCB_VERSION layout."""
+    """AMD SEV-SNP TCB_VERSION (Milan/Genoa and Turin layouts)."""
 
     boot_loader: int
     tee: int
     snp: int
     microcode: int
+    fmc: int = 0
 
     @classmethod
-    def from_u64(cls, raw: int) -> TcbVersion:
-        return cls(
-            boot_loader=raw & 0xFF,
-            tee=(raw >> 8) & 0xFF,
-            snp=(raw >> 48) & 0xFF,
-            microcode=(raw >> 56) & 0xFF,
+    def from_u64(
+        cls, raw: int, *, cpuid_fam_id: int = CPUID_FAMILY_MILAN_GENOA
+    ) -> TcbVersion:
+        if cpuid_fam_id == CPUID_FAMILY_TURIN:
+            return cls(
+                boot_loader=(raw >> 8) & 0xFF,
+                tee=(raw >> 16) & 0xFF,
+                snp=(raw >> 24) & 0xFF,
+                microcode=(raw >> 56) & 0xFF,
+                fmc=raw & 0xFF,
+            )
+        if cpuid_fam_id in (0, CPUID_FAMILY_MILAN_GENOA):
+            return cls(
+                boot_loader=raw & 0xFF,
+                tee=(raw >> 8) & 0xFF,
+                snp=(raw >> 48) & 0xFF,
+                microcode=(raw >> 56) & 0xFF,
+            )
+        raise VerificationError(
+            "report_malformed", f"unsupported SEV-SNP CPUID family 0x{cpuid_fam_id:02x}"
         )
 
     def meets(self, floor: TcbVersion) -> bool:
@@ -62,6 +79,7 @@ class TcbVersion:
             and self.tee >= floor.tee
             and self.snp >= floor.snp
             and self.microcode >= floor.microcode
+            and self.fmc >= floor.fmc
         )
 
 
@@ -80,6 +98,7 @@ _VCEK_TCB_OIDS = {
     "snp": _VCEK_OID + "3.3",
     "microcode": _VCEK_OID + "3.8",
 }
+_VCEK_FMC_OID = _VCEK_OID + "3.9"
 _VCEK_HWID_OID = _VCEK_OID + "4"
 
 
@@ -100,6 +119,7 @@ class SnpReport:
     chip_id: bytes
     signature_r: int
     signature_s: int
+    cpuid_fam_id: int = 0
 
 
 def parse_report(raw: bytes) -> SnpReport:
@@ -111,6 +131,7 @@ def parse_report(raw: bytes) -> SnpReport:
     if version < 2:
         raise VerificationError("report_malformed", f"report version {version}")
     vmpl, signature_algo = struct.unpack_from("<II", raw, 0x30)
+    cpuid_fam_id = raw[0x188] if version >= 3 else 0
     (current,) = struct.unpack_from("<Q", raw, 0x38)
     (reported,) = struct.unpack_from("<Q", raw, 0x180)
     (committed,) = struct.unpack_from("<Q", raw, 0x1E0)
@@ -121,10 +142,10 @@ def parse_report(raw: bytes) -> SnpReport:
         policy=policy,
         vmpl=vmpl,
         signature_algo=signature_algo,
-        current_tcb=TcbVersion.from_u64(current),
-        reported_tcb=TcbVersion.from_u64(reported),
-        committed_tcb=TcbVersion.from_u64(committed),
-        launch_tcb=TcbVersion.from_u64(launch),
+        current_tcb=TcbVersion.from_u64(current, cpuid_fam_id=cpuid_fam_id),
+        reported_tcb=TcbVersion.from_u64(reported, cpuid_fam_id=cpuid_fam_id),
+        committed_tcb=TcbVersion.from_u64(committed, cpuid_fam_id=cpuid_fam_id),
+        launch_tcb=TcbVersion.from_u64(launch, cpuid_fam_id=cpuid_fam_id),
         report_data=raw[0x50:0x90],
         measurement=raw[0x90:0xC0],
         host_data=raw[0xC0:0xE0],
@@ -132,6 +153,7 @@ def parse_report(raw: bytes) -> SnpReport:
         # ECDSA r and s: 72-byte little-endian, zero-padded above 48 bytes.
         signature_r=int.from_bytes(raw[0x2A0:0x2E8], "little"),
         signature_s=int.from_bytes(raw[0x2E8:0x330], "little"),
+        cpuid_fam_id=cpuid_fam_id,
     )
 
 
@@ -227,7 +249,10 @@ def _der_small_int(raw: bytes) -> int:
 def verify_vcek_matches_report(vcek: x509.Certificate, report: SnpReport) -> None:
     """The VCEK is derived for one chip and one TCB; both must be the report's."""
     exts = {e.oid.dotted_string: e.value for e in vcek.extensions}
-    for name, oid in _VCEK_TCB_OIDS.items():
+    tcb_oids = dict(_VCEK_TCB_OIDS)
+    if report.cpuid_fam_id == CPUID_FAMILY_TURIN:
+        tcb_oids["fmc"] = _VCEK_FMC_OID
+    for name, oid in tcb_oids.items():
         value = exts.get(oid)
         if not isinstance(value, x509.UnrecognizedExtension):
             raise VerificationError("amd_chain_invalid", f"VCEK has no {name} TCB")
@@ -236,9 +261,14 @@ def verify_vcek_matches_report(vcek: x509.Certificate, report: SnpReport) -> Non
                 "amd_chain_invalid", f"VCEK {name} TCB differs from reported TCB"
             )
     hwid = exts.get(_VCEK_HWID_OID)
-    if not isinstance(hwid, x509.UnrecognizedExtension) or hwid.value != (
-        report.chip_id
-    ):
+    if not isinstance(hwid, x509.UnrecognizedExtension):
+        raise VerificationError("amd_chain_invalid", "VCEK is for another chip")
+    hwid_matches = hwid.value == report.chip_id or (
+        report.cpuid_fam_id == CPUID_FAMILY_TURIN
+        and len(hwid.value) == 8
+        and report.chip_id == hwid.value + b"\x00" * 56
+    )
+    if not hwid_matches:
         raise VerificationError("amd_chain_invalid", "VCEK is for another chip")
 
 

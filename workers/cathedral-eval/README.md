@@ -82,7 +82,7 @@ an `InferenceExchangeResponse`.
 | `CATHEDRAL_EVAL_PLATFORM_URL` | required | https origin |
 | `CATHEDRAL_EVAL_PLATFORM_TOKEN_FILE` | required | mode-600 file |
 | `CATHEDRAL_API_KEY_FILE` | required | mode-600 file; never logged |
-| `CATHEDRAL_API_URL` | `https://api.polaris.computer` | |
+| `CATHEDRAL_API_URL` | `https://cathedral.computer` | |
 | `CATHEDRAL_EVAL_HOTEL_ID` | unset | dedicated hotel; unset = shared tenancy (never weight-eligible) |
 | `CATHEDRAL_EVAL_MAX_ROOMS` | `1` | concurrent rooms |
 | `CATHEDRAL_EVAL_MAX_SPEND_USD` | `10` | per room |

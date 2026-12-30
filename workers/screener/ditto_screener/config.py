@@ -265,7 +265,7 @@ class ScreenerConfig:
     build_backend: str = "local"
     """``local`` (default) builds with the local Docker daemon; ``cathedral``
     builds inside a Cathedral sealed room and saves a build receipt."""
-    cathedral_api_url: str = "https://api.polaris.computer"
+    cathedral_api_url: str = "https://cathedral.computer"
     cathedral_api_key_file: str | None = None
     """Path to the Cathedral API key; read at use, never logged."""
     cathedral_team_id: str | None = None
@@ -639,7 +639,7 @@ def parse_screener_config_from_env() -> ScreenerConfig:
         ),
         build_backend=os.environ.get("SCREENER_BUILD_BACKEND", "local").strip(),
         cathedral_api_url=os.environ.get(
-            "SCREENER_CATHEDRAL_API_URL", "https://api.polaris.computer"
+            "SCREENER_CATHEDRAL_API_URL", "https://cathedral.computer"
         )
         .strip()
         .rstrip("/"),
