@@ -207,6 +207,7 @@ class FakeCathedral:
                             "next_after": None,
                         },
                         "guest_receipts": {
+                            "capture": "partial",
                             "capture_note": (
                                 "The room still runs: receipts it signs later "
                                 "are in a later download."
@@ -217,6 +218,7 @@ class FakeCathedral:
                 )
             cathedral_receipts = [{"n": 1, "action": "sandbox.create"}]
             guest_receipts = [{"receipt_id": "g1", "event": "create"}]
+            capture = "full"
             capture_note = (
                 "Every receipt the guest signed for this room was read when deleted."
             )
@@ -224,6 +226,7 @@ class FakeCathedral:
                 cathedral_receipts.append({"n": 2, "action": "sandbox.delete"})
                 guest_receipts.append({"receipt_id": "g2", "event": "delete"})
             else:
+                capture = "partial"
                 capture_note = (
                     "The room still runs: receipts it signs later are in a "
                     "later download."
@@ -238,6 +241,7 @@ class FakeCathedral:
                         "next_after": None,
                     },
                     "guest_receipts": {
+                        "capture": capture,
                         "capture_note": capture_note,
                         "receipts": guest_receipts,
                     },
@@ -1135,6 +1139,7 @@ def test_collect_evidence_preserves_guest_receipts_when_first_page_omits_them() 
                 "head": "h2",
             },
             "guest_receipts": {
+                "capture": "full",
                 "receipts": [{"receipt_id": "g1", "action": "delete"}],
                 "next_offset": None,
                 "head": "gh1",
@@ -1293,3 +1298,185 @@ async def test_cathedral_builder_sends_team_header_when_configured(
     monkeypatch.setenv("SCREENER_CATHEDRAL_TEAM_ID", "omni-aura")
     with pytest.raises(ScreenerConfigError, match="SCREENER_CATHEDRAL_TEAM_ID"):
         parse_screener_config_from_env()
+
+
+def test_evidence_has_terminal_delete_requires_full_capture_and_last_delete() -> None:
+    def _bundle(
+        guest_receipts: list[dict[str, Any]], *, capture: str | None = "full"
+    ) -> dict[str, Any]:
+        guest: dict[str, Any] = {"receipts": guest_receipts}
+        if capture is not None:
+            guest["capture"] = capture
+        return {
+            "cathedral_receipts": {
+                "receipts": [
+                    {"n": 1, "action": "sandbox.create"},
+                    {"n": 2, "action": "sandbox.delete"},
+                ]
+            },
+            "guest_receipts": guest,
+        }
+
+    assert (
+        cathedral_build.evidence_has_terminal_delete(
+            _bundle([{"event": "create"}, {"event": "delete"}], capture="full")
+        )
+        is True
+    )
+    # Missing or non-full capture must be rejected even if a delete receipt exists.
+    assert (
+        cathedral_build.evidence_has_terminal_delete(
+            _bundle([{"event": "create"}, {"event": "delete"}], capture=None)
+        )
+        is False
+    )
+    assert (
+        cathedral_build.evidence_has_terminal_delete(
+            _bundle([{"event": "create"}, {"event": "delete"}], capture="partial")
+        )
+        is False
+    )
+    # A delete followed by another guest receipt is not a terminal delete.
+    assert (
+        cathedral_build.evidence_has_terminal_delete(
+            _bundle(
+                [{"event": "create"}, {"event": "delete"}, {"event": "exec"}],
+                capture="full",
+            )
+        )
+        is False
+    )
+
+
+def test_merge_evidence_pages_uses_last_page_capture_status() -> None:
+    pages = [
+        {
+            "schema": cathedral_build.EVIDENCE_SCHEMA,
+            "sandbox_id": _SANDBOX,
+            "cathedral_receipts": {
+                "receipts": [{"n": 1, "action": "sandbox.create"}],
+                "next_after": 1,
+                "head": "h1",
+            },
+            "guest_receipts": {
+                "capture": "partial",
+                "capture_note": "The room still runs.",
+                "receipts": [{"receipt_id": "g1", "event": "create"}],
+                "next_offset": 1,
+            },
+        },
+        {
+            "schema": cathedral_build.EVIDENCE_SCHEMA,
+            "sandbox_id": _SANDBOX,
+            "cathedral_receipts": {
+                "receipts": [{"n": 2, "action": "sandbox.delete"}],
+                "next_after": None,
+                "head": "h2",
+            },
+            "guest_receipts": {
+                "capture": "full",
+                "capture_note": "Complete.",
+                "receipts": [{"receipt_id": "g2", "event": "delete"}],
+                "next_offset": None,
+            },
+        },
+    ]
+    calls = 0
+
+    def fetch(_after: int, _offset: int) -> dict[str, Any]:
+        nonlocal calls
+        page = pages[calls]
+        calls += 1
+        return page
+
+    merged = cathedral_build.merge_evidence_pages(fetch, _SANDBOX)
+    assert merged["guest_receipts"]["capture"] == "full"
+    assert cathedral_build.evidence_has_terminal_delete(merged) is True
+
+
+async def test_failed_archive_fetch_skips_saving_receipt(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    tarball = _valid_tar()
+    fake = FakeCathedral(tarball, corrupt_part="image.tar.part-aaa")
+    cfg = _config(make_config, tmp_path)
+    tar_file = tmp_path / "src.tgz"
+    tar_file.write_bytes(tarball)
+    settings = CathedralBuildSettings(
+        api_url=cfg.cathedral_api_url,
+        api_key_file=cfg.cathedral_api_key_file or "",
+        template=cfg.cathedral_template,
+        builder_image=cfg.cathedral_builder_image,
+        builder_digest=cfg.cathedral_builder_digest,
+        memory=cfg.cathedral_build_memory,
+        max_spend_usd=cfg.cathedral_max_spend_usd,
+        receipt_dir=cfg.cathedral_receipt_dir,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)) as client:
+        builder = CathedralBuilder(
+            settings, client=client, poll_interval=0.0, retry_delay=0.0
+        )
+        with pytest.raises(
+            cathedral_build.CathedralInfrastructureError, match="does not match"
+        ):
+            await builder.build(
+                str(tar_file),
+                agent_id="agent-1",
+                attempt_id="attempt-1",
+                timeout=60.0,
+                max_archive_bytes=10_000_000,
+                disk_reserve_bytes=0,
+            )
+    assert fake.deleted is True
+    receipt_dir = Path(cfg.cathedral_receipt_dir)
+    assert not receipt_dir.exists() or list(receipt_dir.iterdir()) == []
+
+
+async def test_cathedral_disk_gib_config_validation_and_create_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = tmp_path / "key"
+    key.write_text("secret-key\n")
+    _base_env(monkeypatch)
+    monkeypatch.setenv("SCREENER_BUILD_BACKEND", "cathedral")
+    monkeypatch.setenv("SCREENER_CATHEDRAL_API_KEY_FILE", str(key))
+    monkeypatch.delenv("SCREENER_CATHEDRAL_DISK_GIB", raising=False)
+    assert parse_screener_config_from_env().cathedral_disk_gib is None
+
+    monkeypatch.setenv("SCREENER_CATHEDRAL_DISK_GIB", "100")
+    assert parse_screener_config_from_env().cathedral_disk_gib == 100
+
+    for bad in ("49", "101", "0", "big"):
+        monkeypatch.setenv("SCREENER_CATHEDRAL_DISK_GIB", bad)
+        with pytest.raises(ScreenerConfigError, match="SCREENER_CATHEDRAL_DISK_GIB"):
+            parse_screener_config_from_env()
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(201, json={"id": "sbx-disk-1"})
+
+    base_kwargs: dict[str, Any] = {
+        "api_url": "https://cathedral.test",
+        "api_key_file": str(key),
+        "template": "sealed-4x8",
+        "builder_image": "docker:27-dind",
+        "builder_digest": _BUILDER_DIGEST,
+        "memory": "7g",
+        "max_spend_usd": 0.5,
+        "receipt_dir": str(tmp_path / "receipts"),
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        default_builder = CathedralBuilder(
+            CathedralBuildSettings(**base_kwargs), client=client
+        )
+        await default_builder._create_room(client, "secret-key", "k1")
+
+        large_builder = CathedralBuilder(
+            CathedralBuildSettings(**base_kwargs, disk_gib=100), client=client
+        )
+        await large_builder._create_room(client, "secret-key", "k2")
+
+    assert "resources" not in seen_bodies[0]
+    assert seen_bodies[1]["resources"] == {"disk_gib": 100}

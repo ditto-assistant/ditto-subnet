@@ -100,16 +100,17 @@ def evidence_has_terminal_delete(evidence: dict[str, Any]) -> bool:
     guest = evidence.get("guest_receipts")
     if not isinstance(guest, dict):
         return False
+    if guest.get("capture") != "full":
+        return False
     capture_note = guest.get("capture_note")
     if isinstance(capture_note, str) and "still runs" in capture_note.lower():
         return False
     guest_list = guest.get("receipts")
-    if not isinstance(guest_list, list):
+    if not isinstance(guest_list, list) or not guest_list:
         return False
-    return any(
-        isinstance(entry, dict)
-        and (entry.get("event") == "delete" or entry.get("action") == "delete")
-        for entry in guest_list
+    last = guest_list[-1]
+    return isinstance(last, dict) and (
+        last.get("event") == "delete" or last.get("action") == "delete"
     )
 
 
@@ -330,13 +331,17 @@ def merge_evidence_pages(
             if isinstance(page.get("guest_receipts"), dict)
             else guest
         )
-        merged["guest_receipts"] = {
+        merged_guest = {
             **guest,
             "receipts": guest_receipts,
             "offset": 0,
             "next_offset": None,
             "count": max(int(last_guest.get("count") or 0), len(guest_receipts)),
         }
+        for key in ("capture", "capture_note"):
+            if key in last_guest:
+                merged_guest[key] = last_guest[key]
+        merged["guest_receipts"] = merged_guest
     merged["complete"] = True
     return merged
 
@@ -357,6 +362,7 @@ class CathedralBuildSettings:
     tenancy: str = "shared"
     dedicated_hotel: str | None = None
     team_id: str | None = None
+    disk_gib: int | None = None
 
 
 @dataclass(frozen=True)
@@ -569,6 +575,7 @@ class CathedralBuilder:
             if archive_path is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(archive_path)
+                archive_path = None
             raise
         finally:
             receipt_path: str | None = None
@@ -588,7 +595,7 @@ class CathedralBuilder:
                         self._rooms.pop(attempt_key, None)
                     if cancelled:
                         raise asyncio.CancelledError
-                    if result_bytes is not None:
+                    if result_bytes is not None and archive_path is not None:
                         if not deleted:
                             logger.warning(
                                 "cathedral build receipt for %s skipped: room was "
@@ -631,6 +638,8 @@ class CathedralBuilder:
             body["tenancy"] = "dedicated"
             if settings.dedicated_hotel:
                 body["dedicated_hotel"] = settings.dedicated_hotel
+        if settings.disk_gib is not None:
+            body["resources"] = {"disk_gib": settings.disk_gib}
         response = await self._call(
             client,
             key,

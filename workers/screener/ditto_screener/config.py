@@ -284,6 +284,9 @@ class ScreenerConfig:
     production scoring/builds on reserved AMD SEV-SNP hotels)."""
     cathedral_dedicated_hotel: str | None = None
     """Assigned dedicated hotel ID when ``cathedral_tenancy == 'dedicated'``."""
+    cathedral_disk_gib: int | None = None
+    """Optional Cathedral room rootfs disk size in GiB (50..100); None uses
+    Cathedral's default (50 GiB)."""
     screener_mnemonic_file: str | None = None
     """Mode-0600 file containing the signing mnemonic (preferred over env)."""
 
@@ -429,6 +432,12 @@ def _validate_cathedral(config: ScreenerConfig) -> None:
         raise ScreenerConfigError(
             "SCREENER_CATHEDRAL_DEDICATED_HOTEL requires "
             "SCREENER_CATHEDRAL_TENANCY=dedicated"
+        )
+    if config.cathedral_disk_gib is not None and not (
+        50 <= config.cathedral_disk_gib <= 100
+    ):
+        raise ScreenerConfigError(
+            "SCREENER_CATHEDRAL_DISK_GIB must be between 50 and 100"
         )
 
 
@@ -668,6 +677,7 @@ def parse_screener_config_from_env() -> ScreenerConfig:
         cathedral_dedicated_hotel=(
             os.environ.get("SCREENER_CATHEDRAL_DEDICATED_HOTEL", "").strip() or None
         ),
+        cathedral_disk_gib=_parse_optional_int("SCREENER_CATHEDRAL_DISK_GIB"),
         screener_mnemonic_file=(
             os.environ.get("SCREENER_MNEMONIC_FILE", "").strip() or None
         ),
