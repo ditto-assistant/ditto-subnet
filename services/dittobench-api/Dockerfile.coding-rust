@@ -10,7 +10,8 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/supervisor ./cmd/dittobench-coding-
 
 FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN chmod -R go-w /usr/local/rustup
+RUN chmod -R go-w /usr/local/rustup \
+    && ln -s "$(rustc --print sysroot)/bin/rustc" /opt/rustc
 
 FROM toolchain AS build
 WORKDIR /src/rust
@@ -37,7 +38,7 @@ COPY --from=build --chmod=0555 /out/driver /usr/local/bin/dittobench-test-driver
 COPY --from=build /out/deps/ /opt/deps/
 COPY --from=supervisor --chmod=0555 /out/supervisor /usr/local/bin/dittobench-coding-supervisor
 RUN mkdir -p /opt/coding-rust /workspace /out \
-    && ln -s /usr/local/rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/rustc /opt/rustc \
+    && test -x /opt/rustc \
     && /usr/bin/python3 -c 'import hashlib,json,pathlib; p=pathlib.Path; body={"schema":"dittobench-coding-rust-toolchain-v1","compiler_sha256":hashlib.sha256(p("/opt/rustc").read_bytes()).hexdigest(),"bridge_library_sha256":hashlib.sha256(p("/opt/deps/libcoding_rust_suite.rlib").read_bytes()).hexdigest()}; p("/opt/coding-rust/toolchain.json").write_text(json.dumps(body,sort_keys=True,separators=(",",":")))' \
     && chmod 0444 /opt/coding-rust/toolchain.json
 WORKDIR /workspace
