@@ -137,6 +137,9 @@ def load_config(env: Mapping[str, str] | None = None) -> WorkerConfig:
         min_lifetime_seconds=_int(
             env, "CATHEDRAL_EVAL_MIN_LIFETIME_SECONDS", 1800, 600, 86_400
         ),
+        lifetime_slack_seconds=_int(
+            env, "CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS", 900, 0, 86_400
+        ),
         max_exec_seconds=_int(
             env, "CATHEDRAL_EVAL_MAX_EXEC_SECONDS", 4 * 3600, 60, 86_400
         ),

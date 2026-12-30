@@ -142,7 +142,8 @@ class World:
             self.deleted = self.deletes_confirm
             return httpx.Response(202, json={})
         if path == f"/v1/sandboxes/{SBX}/files" and request.method == "PUT":
-            assert query["mode"] == ["600"]
+            assert query["mode"] == ["384"]
+            assert int(query["mode"][0]) == 0o600 <= 0o777
             self.put = (query["path"][0], request.content)
             return httpx.Response(200, json={})
         if path == f"/v1/sandboxes/{SBX}/files" and request.method == "GET":
@@ -530,3 +531,174 @@ async def test_cathedral_team_header_sent_when_configured_and_validated(
     assert load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "32"}).max_rooms == 32
     with pytest.raises(ConfigError, match="CATHEDRAL_EVAL_MAX_ROOMS"):
         load_config({**base_env, "CATHEDRAL_EVAL_MAX_ROOMS": "33"})
+
+
+async def test_put_file_sends_decimal_384_for_octal_0600() -> None:
+    seen_modes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = parse_qs(request.url.query.decode())
+        mode = query["mode"][0]
+        seen_modes.append(mode)
+        if int(mode) > 0o777:
+            return httpx.Response(422, json={"detail": "mode must be <= 511"})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = CathedralClient(
+            CATHEDRAL, lambda: API_KEY, http, retry_delay=0.0, sleep=_noop_sleep
+        )
+        await client.put_file(SBX, LEASE_PATH, b"{}", key="put-key")
+
+    assert seen_modes == [str(0o600)]
+    assert seen_modes == ["384"]
+
+
+async def test_post_execs_retries_on_502_503_504_with_same_idempotency_key() -> None:
+    world = World()
+    exec_statuses = [502, 503, 504, 200]
+    exec_keys: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and request.url.path == f"/v1/sandboxes/{SBX}/execs"
+        ):
+            exec_keys.append(request.headers.get("Idempotency-Key"))
+            status = exec_statuses.pop(0)
+            if status != 200:
+                return httpx.Response(status)
+        return world.handler(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        cathedral, platform = _clients(http)
+        runner = LeaseRunner(_config(), cathedral, platform, clock=lambda: T0 + 1000)
+        await runner.run(parse_lease(world.lease_body()))
+
+    assert world.failures == []
+    assert len(world.results) == 1
+    assert len(exec_keys) == 4
+    assert exec_keys[0] is not None and len(set(exec_keys)) == 1
+
+
+async def test_post_execs_does_not_retry_non_retryable_422() -> None:
+    world = World()
+    exec_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal exec_attempts
+        if (
+            request.method == "POST"
+            and request.url.path == f"/v1/sandboxes/{SBX}/execs"
+        ):
+            exec_attempts += 1
+            return httpx.Response(422)
+        return world.handler(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        cathedral, platform = _clients(http)
+        runner = LeaseRunner(_config(), cathedral, platform, clock=lambda: T0 + 1000)
+        await runner.run(parse_lease(world.lease_body()))
+
+    assert exec_attempts == 1
+    assert [f["code"] for f in world.failures] == ["cathedral_unavailable"]
+    assert ("DELETE", f"/v1/sandboxes/{SBX}") in world.requests
+
+
+@pytest.mark.parametrize(
+    ("delete_status", "get_status"),
+    [(404, 404), (202, 404), (404, 200)],
+)
+async def test_delete_room_treats_404_as_deleted_without_waiting(
+    delete_status: int, get_status: int
+) -> None:
+    sleeps: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(delete_status)
+        if request.method == "GET":
+            if get_status == 200:
+                return httpx.Response(200, json={"state": "deleted"})
+            return httpx.Response(get_status)
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = CathedralClient(
+            CATHEDRAL,
+            lambda: API_KEY,
+            http,
+            retry_delay=0.0,
+            poll_interval=3.0,
+            delete_timeout=180.0,
+            sleep=record_sleep,
+        )
+        assert await client.delete_room(SBX, key="del-key") is True
+
+    assert sleeps == []
+
+
+async def test_resolve_does_not_sleep_after_final_failed_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ditto_cathedral_eval import runner as runner_mod
+    from ditto_cathedral_eval.platform import PlatformError
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    async def always_fail() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PlatformError("boom")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200))
+    ) as http:
+        cathedral, platform = _clients(http)
+        runner = LeaseRunner(_config(), cathedral, platform, clock=lambda: T0 + 1000)
+        await runner._resolve(always_fail, "lease-1")
+
+    assert attempts == runner_mod._SUBMIT_ATTEMPTS
+    assert len(sleeps) == runner_mod._SUBMIT_ATTEMPTS - 1
+
+
+def test_config_lifetime_slack_seconds_env(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    assert load_config(env).lifetime_slack_seconds == 900
+    assert (
+        load_config(
+            {**env, "CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS": "1200"}
+        ).lifetime_slack_seconds
+        == 1200
+    )
+    assert (
+        load_config(
+            {**env, "CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS": "0"}
+        ).lifetime_slack_seconds
+        == 0
+    )
+    with pytest.raises(ConfigError, match="CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS"):
+        load_config({**env, "CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS": "-1"})
+    with pytest.raises(ConfigError, match="CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS"):
+        load_config({**env, "CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS": "86401"})
+
+
+@pytest.mark.parametrize("bad_room_input", [None, "", 123, ["not-a-str"]])
+def test_parse_lease_rejects_missing_or_non_string_room_input_b64(
+    bad_room_input: Any,
+) -> None:
+    world = World()
+    body = world.lease_body()
+    body["room_input_b64"] = bad_room_input
+    with pytest.raises(LeaseInvalid, match="room_input_b64"):
+        parse_lease(body)

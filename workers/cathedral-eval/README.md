@@ -88,6 +88,7 @@ an `InferenceExchangeResponse`.
 | `CATHEDRAL_EVAL_MAX_SPEND_USD` | `10` | per room |
 | `CATHEDRAL_EVAL_MAX_EXEC_SECONDS` | `14400` | cap on the exec timeout |
 | `CATHEDRAL_EVAL_MIN_LIFETIME_SECONDS` | `1800` | |
+| `CATHEDRAL_EVAL_LIFETIME_SLACK_SECONDS` | `900` | extra room lifetime past lease deadline |
 | `CATHEDRAL_EVAL_POLL_SECONDS` | `30` | idle lease poll |
 | `CATHEDRAL_EVAL_ROOM_IMAGE` | `docker:27-dind` | |
 | `CATHEDRAL_EVAL_WORKER_ID` | `cathedral-eval` | |

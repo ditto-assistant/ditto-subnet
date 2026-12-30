@@ -177,7 +177,8 @@ class LeaseRunner:
                     attempt,
                     error,
                 )
-                await asyncio.sleep(min(30.0, 2.0 * attempt))
+                if attempt < _SUBMIT_ATTEMPTS:
+                    await asyncio.sleep(min(30.0, 2.0 * attempt))
         logger.error("cathedral lease %s left unresolved at Platform", lease_id)
 
     def _windows(self, issued: IssuedLease) -> tuple[int, int]:
