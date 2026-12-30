@@ -129,8 +129,7 @@ const defaultHandler = {
 const DEFAULT_MCP_RESOURCE = 'https://backroom.dittobench.ai/mcp'
 const OAUTH_PURGE_CURSOR_KEY = 'backroom:oauth-purge-cursor'
 
-function mcpResourceForRequest(request: Request) {
-  const url = new URL(request.url)
+function mcpResourceForRequest(url: URL): string | null {
   const isLoopback =
     url.hostname === 'localhost' ||
     url.hostname === '127.0.0.1' ||
@@ -139,7 +138,7 @@ function mcpResourceForRequest(request: Request) {
   if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback)) {
     return `${url.origin}/mcp`
   }
-  return DEFAULT_MCP_RESOURCE
+  return null
 }
 
 function createOAuthProvider(env: BackroomEnv, resource = DEFAULT_MCP_RESOURCE) {
@@ -151,6 +150,11 @@ function createOAuthProvider(env: BackroomEnv, resource = DEFAULT_MCP_RESOURCE) 
     tokenEndpoint: '/token',
     clientRegistrationEndpoint: '/register',
     scopesSupported: discoveryScopes,
+    // workers-oauth-provider 1.2+ replaced resourceMetadata.scopes_supported
+    // with requiredScopes. It is advertised in RFC 9728 metadata and 401
+    // challenges and is never enforced by OAuthProvider on /mcp requests;
+    // BackroomMcpHandler enforces per-tool scopes (including observer-only
+    // grants) against ctx.props.
     requiredScopes: discoveryScopes,
     resourceMetadata: {
       resource,
@@ -192,8 +196,20 @@ function applySecurityHeaders(response: Response, request: Request) {
 
 export default {
   async fetch(request: Request, env: BackroomEnv, ctx: ExecutionContext) {
-    const oauthEnv = cacheOAuthTokenReads(env, request, ctx)
     const requestUrl = new URL(request.url)
+    const resource = mcpResourceForRequest(requestUrl)
+    if (!resource) {
+      // Fail closed on non-loopback HTTP requests so metadata never advertises
+      // a different resource origin than authorization accepts.
+      return applySecurityHeaders(
+        Response.json(
+          { error: 'invalid_request', error_description: 'HTTPS is required' },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        ),
+        request,
+      )
+    }
+    const oauthEnv = cacheOAuthTokenReads(env, request, ctx)
     // RFC 9728 serves path-scoped protected-resource metadata at
     // /.well-known/oauth-protected-resource/mcp in workers-oauth-provider 1.x;
     // alias the root metadata path to /mcp so clients probing the root still
@@ -204,10 +220,11 @@ export default {
       aliased.pathname = '/.well-known/oauth-protected-resource/mcp'
       providerRequest = new Request(aliased, request)
     }
-    const response = await createOAuthProvider(
-      env,
-      mcpResourceForRequest(request),
-    ).fetch(providerRequest, oauthEnv, ctx)
+    const response = await createOAuthProvider(env, resource).fetch(
+      providerRequest,
+      oauthEnv,
+      ctx,
+    )
     if (requestUrl.pathname === '/mcp' && response.status === 401) {
       const challenged = new Response(response.body, response)
       const challenge = challenged.headers.get('WWW-Authenticate') ?? 'Bearer'

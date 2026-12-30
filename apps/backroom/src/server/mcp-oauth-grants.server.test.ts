@@ -649,4 +649,24 @@ describe('Backroom MCP OAuth grants (issue #2080)', () => {
     )
     expect(listed.status).toBe(401)
   })
+
+  it('rejects non-loopback HTTP requests before OAuth metadata or authorization', async () => {
+    const h = harness()
+    for (const path of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+      '/authorize',
+    ]) {
+      const response = await worker.fetch(
+        new Request(`http://backroom.dittobench.ai${path}`),
+        h.env,
+        h.ctx,
+      )
+      expect(response.status).toBe(400)
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'invalid_request',
+        error_description: 'HTTPS is required',
+      })
+    }
+  })
 })
