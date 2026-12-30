@@ -333,6 +333,9 @@ Required values are supplied through the production host's protected
   - `SCREENER_CATHEDRAL_MAX_SPEND_USD` (default `0.5`).
   - `SCREENER_CATHEDRAL_RECEIPT_DIR` (default
     `/opt/ditto/screener/state/build-receipts`).
+  - `SCREENER_CATHEDRAL_DISK_GIB` (optional integer `50`..`100`; omitted by
+    default so Cathedral uses its 50 GiB rootfs default, set to `100` to opt
+    in via `resources.disk_gib`).
 - `SCREENER_STATIC_PREFLIGHT_V2_MODE`: `off` (default), `shadow`, or `enforce`.
   `off` and `shadow` preserve the v1 decisive result; `shadow` additionally
   computes the reachability-and-causality v2 candidate for comparison.

@@ -3723,6 +3723,7 @@ class BuildGate:
                 receipt_dir=config.cathedral_receipt_dir,
                 tenancy=config.cathedral_tenancy,
                 dedicated_hotel=config.cathedral_dedicated_hotel,
+                disk_gib=config.cathedral_disk_gib,
             ),
             client=self._cathedral_client,
             rooms=self._cathedral_rooms,
