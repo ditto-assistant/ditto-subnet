@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.600.3 (2026-12-30)
+
+### Bug Fixes
+
+- **screener**: Tighten Cathedral receipt guards and add disk_gib option
+  ([#4075](https://github.com/ditto-assistant/ditto-subnet/pull/4075),
+  [`8c584d6`](https://github.com/ditto-assistant/ditto-subnet/commit/8c584d6200973f09a8a238316c29d931e89ef06c))
+
+
 ## v0.600.2 (2026-12-30)
 
 ### Bug Fixes
