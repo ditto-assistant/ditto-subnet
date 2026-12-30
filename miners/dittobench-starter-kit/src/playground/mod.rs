@@ -251,9 +251,9 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
         .route("/api/tools", get(tools_handler))
         .route("/api/chat", post(chat_handler))
         .route("/api/score", post(score_start_handler))
-        .route("/api/score/:id", get(score_poll_handler))
+        .route("/api/score/{id}", get(score_poll_handler))
         .route("/api/submit", post(submit::submit_start_handler))
-        .route("/api/submit/:id", get(submit::submit_poll_handler))
+        .route("/api/submit/{id}", get(submit::submit_poll_handler))
         .with_state(state);
 
     let addr = format!("127.0.0.1:{port}");

@@ -419,8 +419,8 @@ async fn evaluate(n_tools: usize, n_mem: usize, seed: i64) -> anyhow::Result<()>
 
 async fn practice(n: usize, mem: usize, seed: Option<i64>) -> anyhow::Result<()> {
     let seed = seed.unwrap_or_else(|| {
-        use rand::Rng;
-        rand::thread_rng().gen::<i64>().abs()
+        use rand::RngExt;
+        rand::rng().random_range(0..=i64::MAX)
     });
     let ds = datagen::generate(seed, n, mem);
     eprintln!(
