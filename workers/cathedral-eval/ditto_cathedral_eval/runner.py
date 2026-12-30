@@ -17,6 +17,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import json
 import logging
 import signal
 import time
@@ -57,7 +58,11 @@ FAILURE_CODES: Final = frozenset(
     }
 )
 STATEMENT_MAX_BYTES: Final = 1 << 16
-PER_CASE_MAX_BYTES: Final = 64 << 20
+# Aligned with Platform's RESULT_MAX_BYTES (8 MiB): 5 MiB raw expands to
+# ~6.67 MiB base64, leaving ~1.33 MiB headroom for statement_b64 and evidence
+# so the worker fails cleanly instead of hitting HTTP 413 on submit.
+PER_CASE_MAX_BYTES: Final = 5 * 1024 * 1024
+RESULT_MAX_BYTES: Final = 8 * 1024 * 1024
 # Time kept back from the lease deadline for get, delete, evidence and submit.
 _CLEANUP_MARGIN_SECONDS: Final = 900
 _MIN_EXEC_SECONDS: Final = 300
@@ -295,6 +300,14 @@ class LeaseRunner:
             "per_case_b64": base64.b64encode(per_case).decode("ascii"),
             "evidence": evidence,
         }
+        payload_size = len(
+            json.dumps({"bundle": bundle}, separators=(",", ":")).encode("utf-8")
+        )
+        if payload_size > RESULT_MAX_BYTES:
+            raise LeaseFailure(
+                "room_output_invalid",
+                f"result bundle is {payload_size} bytes (cap {RESULT_MAX_BYTES})",
+            )
         self._self_check(issued, bundle)
         return bundle
 

@@ -71,6 +71,9 @@ _RECEIPT_16 = (
     Path(__file__).resolve().parents[3]
     / "packages/ditto-cathedral-attestation/testdata/cathedral-build-receipt-16.json"
 )
+_RECEIPT_13 = (
+    Path(__file__).resolve().parents[3] / "docs/cathedral-proof/13-d0c20a70.json"
+)
 _HOTEL = FakeCathedral()
 _NOW = datetime.fromtimestamp(T0 + 3600, UTC)
 
@@ -153,9 +156,10 @@ def _edit_b64(bundle: dict[str, Any], key: str, fn: Callable[[bytes], bytes]) ->
 
 
 def test_shipped_anchor_pins_production_evidence() -> None:
-    receipt = json.loads(_RECEIPT_16.read_text())
-    binding = receipt["evidence"]["attestation"]["binding"]
-    assert binding["measurement"] in PINNED_MEASUREMENTS
+    for path in (_RECEIPT_16, _RECEIPT_13):
+        receipt = json.loads(path.read_text())
+        binding = receipt["evidence"]["attestation"]["binding"]
+        assert binding["measurement"] in PINNED_MEASUREMENTS
     assert PINNED_ARK_SHA256 == AMD_GENOA_ARK_SHA256
     assert PINNED_TCB_FLOOR == GENOA_TCB_FLOOR
     assert PINNED_ROOM_IMAGE_DIGEST == (

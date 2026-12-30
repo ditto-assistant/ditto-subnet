@@ -1336,6 +1336,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/cathedral-eval/leases/{lease_id}/requeue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Requeue Lease
+         * @description Manually release an ``infra_failed`` or ``expired`` lease slot.
+         */
+        post: operations["requeue_lease_api_v1_admin_cathedral_eval_leases__lease_id__requeue_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/cathedral-eval/settings": {
         parameters: {
             query?: never;
@@ -26234,7 +26254,7 @@ export interface components {
              * Lease Status
              * @enum {string}
              */
-            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired" | "requeued";
         };
         /** CathedralLeasePage */
         CathedralLeasePage: {
@@ -26251,6 +26271,49 @@ export interface components {
         CathedralLeaseRequest: {
             /** Worker Id */
             worker_id: string;
+        };
+        /**
+         * CathedralLeaseRequeueRequest
+         * @description Explicit operator action to release a failed/expired lease slot.
+         */
+        CathedralLeaseRequeueRequest: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Reason */
+            reason: string;
+        };
+        /** CathedralLeaseRequeueResponse */
+        CathedralLeaseRequeueResponse: {
+            /** Actor */
+            actor: string;
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Lease Status
+             * @constant
+             */
+            lease_status: "requeued";
+            /**
+             * Previous Status
+             * @enum {string}
+             */
+            previous_status: "infra_failed" | "expired";
+            /** Reason */
+            reason: string;
+            /**
+             * Requeued At
+             * Format: date-time
+             */
+            requeued_at: string;
         };
         /**
          * CathedralLeaseResponse
@@ -26320,7 +26383,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired" | "requeued";
             /** Weight Eligible */
             weight_eligible: boolean;
             /** Worker Id */
@@ -26388,7 +26451,7 @@ export interface components {
              * Lease Status
              * @enum {string}
              */
-            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired" | "requeued";
             /**
              * Platform Verdict
              * @enum {string}
@@ -67745,7 +67808,7 @@ export interface operations {
     list_leases_api_v1_admin_cathedral_eval_leases_get: {
         parameters: {
             query?: {
-                status?: ("issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired") | null;
+                status?: ("issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired" | "requeued") | null;
                 agent_id?: string | null;
                 limit?: number;
                 offset?: number;
@@ -67775,6 +67838,55 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    requeue_lease_api_v1_admin_cathedral_eval_leases__lease_id__requeue_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralLeaseRequeueRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralLeaseRequeueResponse"];
+                };
+            };
+            /** @description Unknown Cathedral eval lease. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Lease is not requeueable or already has an attestation. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Confirmation phrase mismatch or invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -26,7 +26,12 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.cathedral_eval import settings_confirmation
+from ditto.api_models.cathedral_eval import (
+    PER_CASE_MAX_BYTES,
+    RESULT_MAX_BYTES,
+    lease_requeue_confirmation,
+    settings_confirmation,
+)
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_server import cathedral_eval as lane
 from ditto.api_server.dependencies import (
@@ -39,6 +44,7 @@ from ditto.db.models import (
     Agent,
     CathedralEvalAttestation,
     CathedralEvalLease,
+    CathedralEvalLeaseRequeue,
     CathedralEvalSettingsAudit,
     InferenceGrant,
     InferenceProviderRoute,
@@ -1183,3 +1189,176 @@ async def test_general_cutover_drains_evaluating_agents_and_finalizes_stage1_sco
         ) == {first_agent.agent_id: [sha1]}
         # Cathedral-recorded scores must never pollute shadow_pairs validator scores.
         assert await lane.shadow_pairs(session, now=env.clock.now) == []
+
+
+def test_per_case_max_bytes_fits_under_result_max_bytes() -> None:
+    per_case_b64 = ((PER_CASE_MAX_BYTES + 2) // 3) * 4
+    statement_b64 = (((1 << 16) + 2) // 3) * 4
+    assert per_case_b64 + statement_b64 + (1 << 20) <= RESULT_MAX_BYTES
+
+
+async def test_admin_requeue_releases_infra_failed_slot_and_records_audit(
+    env: Env,
+) -> None:
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_server import popi as popi_lane
+
+    agent_id = await env.agent_with_ticket()
+    await env.scores(agent_id, [0.5])
+    async with env.maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(mode="enforce"),
+                reason="Enable PoPI enforce for single-replicate requeue test",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("enforce"),
+            ),
+            now=env.clock.now,
+        )
+    assert (
+        await env.settings(
+            mode="canary",
+            canary_agent_ids=[str(agent_id)],
+            replicates_per_agent=1,
+        )
+    ).status_code == 200
+
+    first = (await _issued(env))["lease"]
+    assert first["replicate"] == 0
+    # Mark infra_failed: automatic retry must stay off (204).
+    failed = await env.client.post(
+        f"/api/v1/cathedral-eval/leases/{first['lease_id']}/failure",
+        headers=_WORKER,
+        json={"code": "cathedral_unavailable", "detail": "HTTP 502 on exec"},
+    )
+    assert failed.status_code == 200
+    assert (await env.lease()).status_code == 204
+
+    # Wrong confirmation phrase is rejected (422).
+    bad_confirm = await env.client.post(
+        f"/api/v1/admin/cathedral-eval/leases/{first['lease_id']}/requeue",
+        headers=_ADMIN,
+        json={
+            "reason": "Transient 502 during Cathedral exec",
+            "actor": "ops@test",
+            "confirmation": "WRONG PHRASE",
+        },
+    )
+    assert bad_confirm.status_code == 422
+
+    # Valid manual requeue releases the slot and writes an immutable audit row.
+    requeued = await env.client.post(
+        f"/api/v1/admin/cathedral-eval/leases/{first['lease_id']}/requeue",
+        headers=_ADMIN,
+        json={
+            "reason": "Transient 502 during Cathedral exec",
+            "actor": "ops@test",
+            "confirmation": lease_requeue_confirmation(first["lease_id"]),
+        },
+    )
+    assert requeued.status_code == 200, requeued.text
+    body = requeued.json()
+    assert body["lease_id"] == first["lease_id"]
+    assert body["previous_status"] == "infra_failed"
+    assert body["lease_status"] == "requeued"
+    assert body["actor"] == "ops@test"
+
+    # Requeueing a second time is rejected (409).
+    again = await env.client.post(
+        f"/api/v1/admin/cathedral-eval/leases/{first['lease_id']}/requeue",
+        headers=_ADMIN,
+        json={
+            "reason": "Duplicate requeue attempt should fail",
+            "actor": "ops@test",
+            "confirmation": lease_requeue_confirmation(first["lease_id"]),
+        },
+    )
+    assert again.status_code == 409
+
+    # Audit row and requeued lease status are persisted and filterable via admin list.
+    async with env.maker() as session:
+        audit = await session.scalar(
+            select(CathedralEvalLeaseRequeue).where(
+                CathedralEvalLeaseRequeue.lease_id == first["lease_id"]
+            )
+        )
+        assert audit is not None
+        assert audit.previous_status == "infra_failed"
+        assert audit.actor == "ops@test"
+        assert audit.reason == "Transient 502 during Cathedral exec"
+
+    listed = await env.client.get(
+        "/api/v1/admin/cathedral-eval/leases?status=requeued", headers=_ADMIN
+    )
+    assert listed.status_code == 200
+    assert [row["lease_id"] for row in listed.json()["items"]] == [first["lease_id"]]
+
+    # Worker now receives a fresh lease with replicate=1 and a distinct seed.
+    second = (await _issued(env))["lease"]
+    assert second["lease_id"] != first["lease_id"]
+    assert second["replicate"] == 1
+    assert second["seed"] != first["seed"]
+    # Budget is now full again (1 active non-requeued lease).
+    assert (await env.lease()).status_code == 204
+
+    # Active/verified leases cannot be requeued (409).
+    active_req = await env.client.post(
+        f"/api/v1/admin/cathedral-eval/leases/{second['lease_id']}/requeue",
+        headers=_ADMIN,
+        json={
+            "reason": "Active lease must never be requeued",
+            "actor": "ops@test",
+            "confirmation": lease_requeue_confirmation(second["lease_id"]),
+        },
+    )
+    assert active_req.status_code == 409
+
+
+async def test_canary_mode_leases_newly_uploaded_evaluating_agent_without_prior_score(
+    env: Env,
+) -> None:
+    from ditto.db.models import BenchmarkRollout
+
+    # Set active bench version to BENCH (13) with no prior Score row on the agent.
+    async with env.maker() as session, session.begin():
+        session.add(
+            BenchmarkRollout(
+                rollout_id=uuid4(),
+                from_version=12,
+                desired_version=BENCH,
+                status="activated",
+                created_at=env.clock.now - timedelta(days=2),
+                activated_at=env.clock.now - timedelta(days=2),
+            )
+        )
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey="5Fnewcanary",
+            name="canary-no-score",
+            sha256="9" * 64,
+            status=AgentStatus.EVALUATING,
+            created_at=env.clock.now - timedelta(hours=1),
+            screened_image_sha256="99" * 32,
+            screened_image_size_bytes=1024,
+            screened_image_id="sha256:" + "99" * 32,
+            screened_image_ref="registry.test/canary@sha256:" + "99" * 32,
+            screened_image_upload_id=uuid4(),
+            screened_image_verified_at=env.clock.now - timedelta(hours=1),
+        )
+        session.add(agent)
+        agent_id = agent.agent_id
+
+    assert (
+        await env.settings(mode="canary", canary_agent_ids=[str(agent_id)])
+    ).status_code == 200
+    issued = await _issued(env)
+    lease = issued["lease"]
+    assert lease["agent_id"] == str(agent_id)
+    assert lease["bench_version"] == BENCH
+    assert lease["weight_eligible"] is True
