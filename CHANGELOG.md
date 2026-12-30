@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.600.2 (2026-12-30)
+
+### Bug Fixes
+
+- **cathedral-eval**: Use decimal mode 384, retry execs, polish worker
+  ([#4073](https://github.com/ditto-assistant/ditto-subnet/pull/4073),
+  [`6206ec3`](https://github.com/ditto-assistant/ditto-subnet/commit/6206ec3f0dd7c3b347f4854104d6ef40927fa40b))
+
+### Chores
+
+- **deps**: Upgrade starter-kit to axum 0.8, rand 0.10, ndarray 0.17, tokenizers 0.23
+  ([#4070](https://github.com/ditto-assistant/ditto-subnet/pull/4070),
+  [`b0d5468`](https://github.com/ditto-assistant/ditto-subnet/commit/b0d5468d5cb6bf1d7b95fced14f97b3c89641877))
+
+
 ## v0.600.1 (2026-12-30)
 
 ### Bug Fixes
