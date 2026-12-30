@@ -130,8 +130,6 @@ updates:
       # Prettier minors drift formatting and break format:check without a companion reformat.
       - dependency-name: prettier
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: vitest
-        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: /apps/backroom
