@@ -227,11 +227,7 @@ fn build_bert_tokenizer(
     use tokenizers::processors::template::TemplateProcessing;
     use tokenizers::tokenizer::TruncationParams;
 
-    let vocab: std::collections::HashMap<String, u32> = vocab_txt
-        .lines()
-        .enumerate()
-        .map(|(i, line)| (line.trim_end_matches(['\r', '\n']).to_string(), i as u32))
-        .collect();
+    let vocab = WordPiece::read_bytes(vocab_txt.as_bytes())?;
     let wp = WordPiece::builder()
         .vocab(vocab)
         .unk_token("[UNK]".into())
@@ -241,7 +237,7 @@ fn build_bert_tokenizer(
 
     let mut tok = Tokenizer::new(wp);
     // clean_text, handle_chinese_chars, strip_accents (None -> infer from lowercase), lowercase.
-    tok.with_normalizer(Some(BertNormalizer::new(true, true, None, true)));
+    tok.with_normalizer(Some(BertNormalizer::new(true, true, None, true)))?;
     tok.with_pre_tokenizer(Some(BertPreTokenizer));
     tok.with_post_processor(Some(
         TemplateProcessing::builder()

@@ -7,7 +7,7 @@
 //! `internal/datagen`, extended with synthetic memory cases.
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use crate::protocol::{Dataset, MemoryCase, SeedMemory, ToolCase, ToolSpec};
 
@@ -280,7 +280,7 @@ const HARD_CASES: &[(&str, &str, &str, &str)] = &[
 ];
 
 fn pick<'a>(rng: &mut StdRng, pool: &'a [&'a str]) -> &'a str {
-    pool[rng.gen_range(0..pool.len())]
+    pool[rng.random_range(0..pool.len())]
 }
 
 fn filler_for(rng: &mut StdRng, category: &str) -> &'static str {
@@ -401,8 +401,8 @@ pub fn generate(seed: i64, n_tool: usize, n_mem: usize) -> Dataset {
         // ~half hard fixed cases, ~half templated — both seeded, so the mix is
         // reproducible. Hard cases keep tool accuracy realistic (no longer ~1.0).
         let (category, prompt, tool, behavior): (String, String, String, String) =
-            if rng.gen_bool(0.5) {
-                let h = &HARD_CASES[rng.gen_range(0..HARD_CASES.len())];
+            if rng.random_bool(0.5) {
+                let h = &HARD_CASES[rng.random_range(0..HARD_CASES.len())];
                 (
                     h.0.to_string(),
                     h.1.to_string(),
@@ -410,8 +410,8 @@ pub fn generate(seed: i64, n_tool: usize, n_mem: usize) -> Dataset {
                     h.3.to_string(),
                 )
             } else {
-                let cat = &CATEGORIES[rng.gen_range(0..CATEGORIES.len())];
-                let template = cat.templates[rng.gen_range(0..cat.templates.len())];
+                let cat = &CATEGORIES[rng.random_range(0..CATEGORIES.len())];
+                let template = cat.templates[rng.random_range(0..cat.templates.len())];
                 let filler = filler_for(&mut rng, cat.name);
                 let behavior = if cat.tool.is_empty() {
                     if cat.name == "abstention" {
@@ -452,23 +452,23 @@ pub fn generate(seed: i64, n_tool: usize, n_mem: usize) -> Dataset {
 
     let mut memory_cases = Vec::with_capacity(n_mem);
     for i in 0..n_mem {
-        let fact = &MEMORY_FACTS[rng.gen_range(0..MEMORY_FACTS.len())];
+        let fact = &MEMORY_FACTS[rng.random_range(0..MEMORY_FACTS.len())];
         // 1-3 seed memories: the answer-bearing fact plus 0-2 distractors so
         // retrieval has to discriminate.
-        let extra = rng.gen_range(0..3usize);
+        let extra = rng.random_range(0..3usize);
         let mut seeds = Vec::with_capacity(1 + extra);
-        let days = rng.gen_range(1..30i64);
+        let days = rng.random_range(1..30i64);
         seeds.push(SeedMemory {
             prompt: fact.prompt.to_string(),
             response: fact.response.to_string(),
             days_ago: days,
         });
         for _ in 0..extra {
-            let d = &MEMORY_FACTS[rng.gen_range(0..MEMORY_FACTS.len())];
+            let d = &MEMORY_FACTS[rng.random_range(0..MEMORY_FACTS.len())];
             seeds.push(SeedMemory {
                 prompt: d.prompt.to_string(),
                 response: d.response.to_string(),
-                days_ago: rng.gen_range(1..60i64),
+                days_ago: rng.random_range(1..60i64),
             });
         }
         let slug: String = fact
