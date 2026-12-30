@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.600.4 (2026-12-30)
+
+### Bug Fixes
+
+- **cathedral**: Verifier exec_start/delete, cap align, lease requeue
+  ([#4076](https://github.com/ditto-assistant/ditto-subnet/pull/4076),
+  [`e9a97ac`](https://github.com/ditto-assistant/ditto-subnet/commit/e9a97acb794de5bbe5195fdff83350c3f2dd25e8))
+
+### Chores
+
+- **cathedral**: Switch to cathedral.computer, raise cap, Turin SNP
+  ([#4074](https://github.com/ditto-assistant/ditto-subnet/pull/4074),
+  [`e38f8e4`](https://github.com/ditto-assistant/ditto-subnet/commit/e38f8e4b0baba75074429293c42c95b0c1e2f64c))
+
+
 ## v0.600.3 (2026-12-30)
 
 ### Bug Fixes
