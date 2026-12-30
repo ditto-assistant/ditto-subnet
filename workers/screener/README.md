@@ -322,7 +322,7 @@ Required values are supplied through the production host's protected
   Settings, used only when the backend is `cathedral`:
   - `SCREENER_CATHEDRAL_API_KEY_FILE`: required path to the API key; read at use,
     never logged.
-  - `SCREENER_CATHEDRAL_API_URL` (default `https://api.polaris.computer`).
+  - `SCREENER_CATHEDRAL_API_URL` (default `https://cathedral.computer`).
   - `SCREENER_CATHEDRAL_TEMPLATE` (default `sealed-4x8`).
   - `SCREENER_CATHEDRAL_BUILDER_IMAGE` (default `docker:27-dind`; must be a
     `docker:*-dind` image).

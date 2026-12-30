@@ -125,13 +125,13 @@ def load_config(env: Mapping[str, str] | None = None) -> WorkerConfig:
         platform_url=_origin(env, "CATHEDRAL_EVAL_PLATFORM_URL"),
         platform_token_file=_file(env, "CATHEDRAL_EVAL_PLATFORM_TOKEN_FILE"),
         cathedral_api_url=_origin(
-            env, "CATHEDRAL_API_URL", "https://api.polaris.computer"
+            env, "CATHEDRAL_API_URL", "https://cathedral.computer"
         ),
         cathedral_api_key_file=_file(env, "CATHEDRAL_API_KEY_FILE"),
         hotel_id=hotel,
         cathedral_team_id=team_id,
         room_image=room_image,
-        max_rooms=_int(env, "CATHEDRAL_EVAL_MAX_ROOMS", 1, 1, 32),
+        max_rooms=_int(env, "CATHEDRAL_EVAL_MAX_ROOMS", 1, 1, 64),
         max_spend_usd=_float(env, "CATHEDRAL_EVAL_MAX_SPEND_USD", 10.0, 0.0, 500.0),
         poll_seconds=_float(env, "CATHEDRAL_EVAL_POLL_SECONDS", 30.0, 0.0, 3600.0),
         min_lifetime_seconds=_int(

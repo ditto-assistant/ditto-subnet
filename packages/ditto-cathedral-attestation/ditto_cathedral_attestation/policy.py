@@ -142,6 +142,14 @@ class RunnerPolicy:
         return command_sha256(self.room_command())
 
     def to_json(self) -> dict[str, Any]:
+        tcb_floor = [
+            self.tcb_floor.boot_loader,
+            self.tcb_floor.tee,
+            self.tcb_floor.snp,
+            self.tcb_floor.microcode,
+        ]
+        if self.tcb_floor.fmc != 0:
+            tcb_floor.append(self.tcb_floor.fmc)
         return {
             "schema": POLICY_SCHEMA,
             "room_image_digest": self.room_image_digest,
@@ -150,12 +158,7 @@ class RunnerPolicy:
             "allowed_measurements": sorted(self.allowed_measurements),
             "require_dedicated": self.require_dedicated,
             "pinned_ark_sha256": self.pinned_ark_sha256,
-            "tcb_floor": [
-                self.tcb_floor.boot_loader,
-                self.tcb_floor.tee,
-                self.tcb_floor.snp,
-                self.tcb_floor.microcode,
-            ],
+            "tcb_floor": tcb_floor,
             "receipt_skew_seconds": self.receipt_skew_seconds,
             "template": self.template,
             "room_command_sha256": self.room_command_sha256(),
@@ -170,7 +173,14 @@ class RunnerPolicy:
         if raw.get("schema") != POLICY_SCHEMA:
             raise VerificationError("policy_mismatch", "unknown policy schema")
         try:
-            bl, tee, snp, ucode = (int(x) for x in raw["tcb_floor"])
+            floor_parts = [int(x) for x in raw["tcb_floor"]]
+            if len(floor_parts) == 4:
+                bl, tee, snp, ucode = floor_parts
+                fmc = 0
+            elif len(floor_parts) == 5:
+                bl, tee, snp, ucode, fmc = floor_parts
+            else:
+                raise ValueError("tcb_floor must have 4 or 5 elements")
             policy = cls(
                 room_image_digest=str(raw["room_image_digest"]),
                 runner_image=str(raw["runner_image"]),
@@ -180,7 +190,7 @@ class RunnerPolicy:
                 ),
                 require_dedicated=bool(raw["require_dedicated"]),
                 pinned_ark_sha256=str(raw["pinned_ark_sha256"]),
-                tcb_floor=TcbVersion(bl, tee, snp, ucode),
+                tcb_floor=TcbVersion(bl, tee, snp, ucode, fmc=fmc),
                 receipt_skew_seconds=int(raw["receipt_skew_seconds"]),
                 template=str(raw["template"]),
                 extra=dict(raw.get("extra") or {}),

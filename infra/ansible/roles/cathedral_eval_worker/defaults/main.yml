@@ -17,7 +17,7 @@ cathedral_eval_config_dir: /etc/ditto-cathedral-eval
 cathedral_eval_unit: ditto-cathedral-eval
 
 cathedral_eval_platform_url: https://platform-api.heyditto.ai
-cathedral_eval_api_url: https://api.polaris.computer
+cathedral_eval_api_url: https://cathedral.computer
 # Dedicated SEV-SNP hotel id. Empty = shared tenancy, never weight-eligible.
 cathedral_eval_hotel_id: ""
 cathedral_eval_max_rooms: 1
