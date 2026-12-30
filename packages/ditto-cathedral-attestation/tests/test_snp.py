@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.x509.oid import NameOID
 
 from ditto_cathedral_attestation.errors import VerificationError
+from ditto_cathedral_attestation.policy import RunnerPolicy
 from ditto_cathedral_attestation.snp import (
     CPUID_FAMILY_MILAN_GENOA,
     CPUID_FAMILY_TURIN,
@@ -20,6 +21,12 @@ from ditto_cathedral_attestation.snp import (
     parse_report,
     verify_posture,
     verify_vcek_matches_report,
+)
+from ditto_cathedral_attestation.testing import (
+    FakeCathedral,
+)
+from ditto_cathedral_attestation.testing import (
+    test_policy as make_test_policy,
 )
 
 
@@ -217,3 +224,48 @@ def test_milan_genoa_rejects_short_8_byte_hwid() -> None:
     )
     with pytest.raises(VerificationError, match="another chip"):
         verify_vcek_matches_report(vcek, report)
+
+
+def test_runner_policy_tcb_floor_round_trip_preserves_turin_fmc() -> None:
+    hotel = FakeCathedral()
+    genoa_policy = make_test_policy(hotel, tcb_floor=TcbVersion(12, 0, 28, 88))
+    genoa_json = genoa_policy.to_json()
+    assert genoa_json["tcb_floor"] == [12, 0, 28, 88]
+    reloaded_genoa = RunnerPolicy.from_json(genoa_json)
+    assert reloaded_genoa == genoa_policy
+    assert reloaded_genoa.digest() == genoa_policy.digest()
+
+    turin_floor = TcbVersion(6, 0, 9, 18, fmc=3)
+    turin_policy = make_test_policy(hotel, tcb_floor=turin_floor)
+    turin_json = turin_policy.to_json()
+    assert turin_json["tcb_floor"] == [6, 0, 9, 18, 3]
+    reloaded_turin = RunnerPolicy.from_json(turin_json)
+    assert reloaded_turin == turin_policy
+    assert reloaded_turin.tcb_floor.fmc == 3
+    assert reloaded_turin.digest() == turin_policy.digest()
+    assert (
+        reloaded_turin.digest()
+        != make_test_policy(hotel, tcb_floor=TcbVersion(6, 0, 9, 18, fmc=0)).digest()
+    )
+
+    # Reloaded Turin policy enforces its FMC floor during verify_posture.
+    lower_tcb = TcbVersion(6, 0, 9, 18, fmc=2)
+    hwid8 = b"\x01" * 8
+    _, key = _make_vcek(lower_tcb, hwid=hwid8, include_fmc=True)
+    report = parse_report(
+        _make_report(
+            lower_tcb,
+            key,
+            version=3,
+            cpuid_fam_id=CPUID_FAMILY_TURIN,
+            chip_id=hwid8 + b"\x00" * 56,
+        )
+    )
+    with pytest.raises(VerificationError) as exc:
+        verify_posture(report, tcb_floor=reloaded_turin.tcb_floor)
+    assert exc.value.code == "snp_posture_rejected"
+
+    bad_json = {**turin_json, "tcb_floor": [6, 0, 9]}
+    with pytest.raises(VerificationError) as bad_exc:
+        RunnerPolicy.from_json(bad_json)
+    assert bad_exc.value.code == "policy_mismatch"
