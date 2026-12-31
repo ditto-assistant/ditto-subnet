@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.601.0 (2026-12-31)
+
+### Chores
+
+- **deps**: Bump backroom js-yaml to 4.3.3 and ws to 8.23.4 [DITTO-5030]
+  ([#4077](https://github.com/ditto-assistant/ditto-subnet/pull/4077),
+  [`243cc17`](https://github.com/ditto-assistant/ditto-subnet/commit/243cc1748443af1e9b9a98c6537b16a67694fa34))
+
+### Features
+
+- **infra**: Rename fast-executor served model to ditto/ditto-1-9b
+  ([#4078](https://github.com/ditto-assistant/ditto-subnet/pull/4078),
+  [`b6405cc`](https://github.com/ditto-assistant/ditto-subnet/commit/b6405ccec56ddf28e4d1e80aa792b1d4d43deb93))
+
+
 ## v0.600.4 (2026-12-30)
 
 ### Bug Fixes
