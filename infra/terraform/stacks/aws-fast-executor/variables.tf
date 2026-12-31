@@ -198,7 +198,7 @@ variable "executor_model_sha256" {
 variable "served_model_name" {
   description = "Model id vLLM serves for the executor (--served-model-name); the backend's DITTO_EXECUTOR_MODEL must equal it. Kept stable across executor revisions so the backend contract does not move."
   type        = string
-  default     = "ditto/qwen35-2b-codemode-executor-v1"
+  default     = "ditto/ditto-1-9b"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.served_model_name))

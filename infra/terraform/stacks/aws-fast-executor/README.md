@@ -8,7 +8,7 @@ doc pointer, backend#5375).
 
 | Server | Model (public Hippius Hub `ditto` project, or Hugging Face) | Endpoint |
 |---|---|---|
-| Code Mode executor (main agent) | `ditto/qwen35-9b-codemode-executor:v6.5-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/qwen35-2b-codemode-executor-v1`, 131k ctx + vision on `gpu-l40s`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
+| Code Mode executor (main agent) | `ditto/qwen35-9b-codemode-executor:v6.5-fp8` (Qwen3.5-9B / Affine-I-9B merged SFT+DPO, 128×128 blockwise FP8, served as `ditto/ditto-1-9b`, 131k ctx + vision on `gpu-l40s`) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off, `--max-num-seqs 64`) |
 | Doc pointer + Tools head v2 (two 0.6B encoders, one process) | DocPointer v3 `ditto/qwen3-emb-docpointer:v3-0.6b-distill` (served as `ditto/qwen3-emb-docpointer-v2`) and Tools Head v2 `ditto/qwen3-emb-toolshead:v2-0.6b-merged` (served as `ditto/qwen3-emb-toolshead-v2`), sharing one 0.3 GiB embedding table and tokenizer | `POST /v1/embeddings` by `"model"` (`files/docpointer_server.py`) |
 | CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:v3-r32-warm` (the r=32 LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
@@ -170,7 +170,7 @@ All requests: `https://<executor_hostname>`, header
 `Authorization: Bearer <api key>`, JSON bodies.
 
 **Executor**, `POST /v1/chat/completions`: OpenAI chat completions with
-`"model": "ditto/qwen35-2b-codemode-executor-v1"` (output
+`"model": "ditto/ditto-1-9b"` (output
 `fast_executor_model`; the name stays stable across executor revisions). Send
 `tools` (the Code Mode `run_code` function); calls come back as `tool_calls`.
 Thinking is off by default (`--default-chat-template-kwargs
@@ -415,7 +415,7 @@ gh workflow run infra-plan-apply.yml -f operation=apply -f root=aws-fast-executo
 | Backend setting | Value |
 |---|---|
 | `DITTO_EXECUTOR_BASE_URL` | output `fast_executor_base_url` (`https://<executor_hostname>/v1`; the client appends `/chat/completions`, `/embeddings` or `/cpm/pack`) |
-| `DITTO_EXECUTOR_MODEL` | output `fast_executor_model` (`ditto/qwen35-2b-codemode-executor-v1`) |
+| `DITTO_EXECUTOR_MODEL` | output `fast_executor_model` (`ditto/ditto-1-9b`) |
 | tools-head model | output `fast_executor_tools_head_model` (`ditto/qwen35-tools-head-t08`) |
 | CPM packer model | output `fast_executor_cpm_model` (`ditto/qwen35-cpm-span-recall-r48-m4-t6`; reported, not sent) |
 | doc pointer models | output `fast_executor_docpointer_models` (`ditto/qwen3-emb-0.6b`, `ditto/qwen3-emb-docpointer-q1`; backend `DocPointerBaseModel`, `DocPointerQueryModel` constants) |
@@ -445,7 +445,7 @@ json=(-H 'Content-Type: application/json')
 curl -sS -o /dev/null -w '%{http_code}\n' "$host/v1/models"          # expect 401 (no bearer)
 for s in executor embeddings cpm docpointer; do curl -fsS -K "$cfg" "$host/health/$s" -o /dev/null -w "$s %{http_code}\n"; done
 curl -fsS -K "$cfg" "${json[@]}" "$host/v1/chat/completions" -d '{
-  "model": "ditto/qwen35-2b-codemode-executor-v1",
+  "model": "ditto/ditto-1-9b",
   "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
   "tools": [{"type": "function", "function": {"name": "get_weather",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
