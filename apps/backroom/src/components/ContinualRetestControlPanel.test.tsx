@@ -40,6 +40,7 @@ const SETTINGS: ContinualRetestSettingsControl['effective']['settings'] = {
   retest_mode: 'continual' as const,
   season_duel_seeds: 3,
   season_duel_rotation_seeds: false,
+  idle_rotation_duel_seeds: 'off',
 }
 
 function control(
@@ -101,6 +102,7 @@ function control(
       retest_mode: true,
       season_duel_seeds: true,
       season_duel_rotation_seeds: true,
+      idle_rotation_duel_seeds: true,
     },
     cohort_sizing_supported: true,
   }
@@ -346,6 +348,7 @@ describe('ContinualRetestControlPanel', () => {
       retest_mode: 'continual' as const,
       season_duel_seeds: 3,
       season_duel_rotation_seeds: false,
+      idle_rotation_duel_seeds: 'off',
     })
   })
 

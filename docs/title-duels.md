@@ -210,6 +210,29 @@ season_duel`):
     then, the re-score waits for it);
   - the setting turned off.
 
+**With the priority rotation lane closed.** PoPI `disable_dueling_seasons`
+closes the lane that assigns these seeds. Seasons still open and still queue
+the same re-scores, and the idle-capacity lane runs them after ordinary work,
+on canonical seeds. Those runs keep the board current but add no duel pairs.
+`idle_rotation_duel_seeds` (default `off`) covers that case:
+
+- `on` gives each re-score its season duel seed at the moment the idle lane
+  promotes it, under all the conditions above. It needs
+  `season_duel_rotation_seeds`. The queue order, the number of runs and the
+  fold do not change: a new submission still leases first, and each re-score is
+  still one run. For at most the 20-minute anchor grace, a re-score waits for
+  the season's anchor. The dataset digest of a season seed is generated once
+  per process, not once per run, because generating it holds the dispatch lock.
+- `shadow` runs canonical seeds and logs the seed index each re-score would
+  have taken.
+- `off` is the exact rollback. A ticket still holding a duel seed returns to
+  its canonical seed.
+
+Once shared seeds complete, a member's official score is the mean of its season
+runs instead of the median of its quorum, as it is for any completed wave. That
+can reorder close neighbours in the paid tail. The switch itself never moves
+the crown: only the duel or the standing rule does.
+
 New uploads keep their canonical seeds and join the duel through the continual
 lane if they reach the top five. Putting a new upload on already-public
 season seeds would let it hard-code that season's datagen cases, so that part

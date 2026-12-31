@@ -201,6 +201,7 @@ _SETTINGS: dict[str, tuple[type[BaseModel], frozenset[str]]] = {
                 "retest_mode",
                 "season_duel_seeds",
                 "season_duel_rotation_seeds",
+                "idle_rotation_duel_seeds",
                 "min_dethrone_confirmations",
                 "champion_standing_rank",
                 "wave_membership",

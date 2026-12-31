@@ -352,6 +352,9 @@ def test_projection_matches_shared_title_duel_cases(case: dict[str, Any]) -> Non
     assert decision.dethrones == (case["duel_champion"] == "challenger")
     if challenger.dueling_season_id != king.dueling_season_id:
         return  # rows of two seasons never contest the crown; no pairing
+    if "_stat" not in case:  # comparable rows without one shared seed
+        assert decision.shared_seed_count == 0 and decision.gate_blocked
+        return
     assert decision.method == "duel"
     assert decision.shared_seed_count == case["_stat"]["pairs"]
     assert decision.dethrones == (case["duel_champion"] == "challenger")

@@ -2607,6 +2607,29 @@ const checkCohortCeiling = (
   }
 }
 
+// Mirrors the platform's write-time check: the idle lane only has duel seeds to
+// give under season duels with season-seeded rotations.
+const checkIdleRotationDuelSeeds = (
+  settings: {
+    retest_mode: string
+    season_duel_rotation_seeds: boolean
+    idle_rotation_duel_seeds: string
+  },
+  ctx: z.RefinementCtx,
+) => {
+  if (
+    settings.idle_rotation_duel_seeds !== 'off' &&
+    !(settings.retest_mode === 'season_duel' && settings.season_duel_rotation_seeds)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['idle_rotation_duel_seeds'],
+      message:
+        'idle_rotation_duel_seeds needs retest_mode season_duel with season_duel_rotation_seeds on',
+    })
+  }
+}
+
 // A season duel holding fewer seeds than the crown gate asks for could never
 // move the crown; mirrors the platform's write-time check.
 const checkSeasonDuelSeeds = (
@@ -2725,6 +2748,9 @@ const continualRetestSettingsBaseSchema = z.object({
   // Phase B2: season rotation re-scores run on the season's duel seeds and
   // double as duel evidence (season_duel at v16+ only; off by default).
   season_duel_rotation_seeds: z.boolean().default(false),
+  // The same duel seeds for rotation re-scores the idle-capacity lane runs
+  // while PoPI disable_dueling_seasons is on. shadow only logs.
+  idle_rotation_duel_seeds: z.enum(['off', 'shadow', 'on']).default('off'),
 })
 
 export const continualRetestSettingsSchema =
@@ -2746,6 +2772,7 @@ export const continualRetestSettingsWriteSchema = z
   })
   .superRefine(checkCohortCeiling)
   .superRefine(checkSeasonDuelSeeds)
+  .superRefine(checkIdleRotationDuelSeeds)
 
 export const continualRetestSettingsRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),
@@ -3004,6 +3031,12 @@ export const CONTINUAL_RETEST_EXTENDED_FIELDS: ReadonlyArray<ContinualRetestExte
     label: 'season-seeded rotation re-scores',
     legacyValue: () => false,
     legacyBehaviour: () => 'rotation re-scores keep their canonical seeds',
+  },
+  {
+    field: 'idle_rotation_duel_seeds',
+    label: 'duel seeds for idle-lane rotation re-scores',
+    legacyValue: () => 'off',
+    legacyBehaviour: () => 'idle-lane rotation re-scores keep their canonical seeds',
   },
 ]
 

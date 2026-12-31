@@ -3408,6 +3408,7 @@ describe('continual retest cohort sizing against an older platform', () => {
     retest_mode: false,
     season_duel_seeds: false,
     season_duel_rotation_seeds: false,
+    idle_rotation_duel_seeds: false,
   }
   const fullSupport = Object.fromEntries(
     Object.keys(legacySupport).map((field) => [field, true]),
@@ -3436,6 +3437,7 @@ describe('continual retest cohort sizing against an older platform', () => {
     retest_mode: 'continual' as const,
     season_duel_seeds: 3,
     season_duel_rotation_seeds: false,
+    idle_rotation_duel_seeds: 'off' as const,
   }
 
   it('reads a dethrone minimum up to the 15-seed ceiling but writes at most 10', () => {
@@ -3554,6 +3556,7 @@ describe('continual retest cohort sizing against an older platform', () => {
       retest_mode: false,
       season_duel_seeds: false,
       season_duel_rotation_seeds: false,
+      idle_rotation_duel_seeds: false,
     })
     expect(continualRetestFieldSupport(null).wave_membership).toBe(false)
   })
@@ -3582,6 +3585,7 @@ describe('continual retest write contract', () => {
     retest_mode: 'continual' as const,
     season_duel_seeds: 3,
     season_duel_rotation_seeds: false,
+    idle_rotation_duel_seeds: 'off' as const,
   }
 
   it('refuses a season duel that could never carry a dethrone case', () => {
@@ -3599,8 +3603,26 @@ describe('continual retest write contract', () => {
         retest_mode: 'season_duel',
         season_duel_seeds: 3,
         season_duel_rotation_seeds: false,
+        idle_rotation_duel_seeds: 'off',
       }).success,
     ).toBe(true)
+  })
+
+  it('refuses idle duel seeds without the season duel settings they need', () => {
+    const seeded = {
+      ...complete,
+      retest_mode: 'season_duel' as const,
+      season_duel_rotation_seeds: true,
+      idle_rotation_duel_seeds: 'on' as const,
+    }
+    expect(continualRetestSettingsWriteSchema.safeParse(seeded).success).toBe(true)
+    for (const missing of [
+      { season_duel_rotation_seeds: false },
+      { retest_mode: 'continual' as const },
+    ]) {
+      const refused = continualRetestSettingsWriteSchema.safeParse({ ...seeded, ...missing })
+      expect(refused.error?.issues[0]?.path).toEqual(['idle_rotation_duel_seeds'])
+    }
   })
 
   it('refuses a body missing any field a revision would overwrite', () => {
@@ -3628,6 +3650,7 @@ describe('continual retest write contract', () => {
       'retest_mode',
       'season_duel_seeds',
       'season_duel_rotation_seeds',
+      'idle_rotation_duel_seeds',
     ] as const) {
       const { [field]: _omitted, ...partial } = complete
       expect(continualRetestSettingsWriteSchema.safeParse(partial).success).toBe(false)
@@ -3684,6 +3707,7 @@ describe('continual retest write contract', () => {
       retest_mode: 'continual' as const,
       season_duel_seeds: 3,
       season_duel_rotation_seeds: false,
+      idle_rotation_duel_seeds: 'off',
     })
   })
 

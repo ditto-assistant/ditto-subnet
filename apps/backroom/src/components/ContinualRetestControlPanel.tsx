@@ -453,6 +453,9 @@ export function ContinualRetestControlPanel({
             season_duel_rotation_seeds: state.field_support.season_duel_rotation_seeds
               ? effective.settings.season_duel_rotation_seeds
               : false,
+            idle_rotation_duel_seeds: state.field_support.idle_rotation_duel_seeds
+              ? effective.settings.idle_rotation_duel_seeds
+              : 'off',
           },
           reason,
           confirmation,

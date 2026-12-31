@@ -243,6 +243,7 @@ from ditto.api_server.rotation_duel_seeds import (
     rotation_seed_index,
     rotation_seeds_active,
     season_seed_binding,
+    seed_idle_rotation,
 )
 from ditto.api_server.scoring_gate import (
     PublicSourceRelease,
@@ -2038,6 +2039,60 @@ async def _activate_dueling_rotation_retest(
             allow_season_seed=season_seeds,
         )
     return ticket
+
+
+_SEASON_DATASET_SHA_LIMIT = 32
+_season_dataset_shas: dict[tuple[int, int], str] = {}
+"""Dataset digest per ``(bench_version, season duel seed)``, newest last.
+
+Every member re-scores on the same few season seeds, and generating a digest
+holds the global dispatch lock for seconds. Remembering it keeps season-seeded
+re-scores from slowing the polls that lease new submissions."""
+
+
+def _remember_season_dataset_sha(key: tuple[int, int], digest: str) -> None:
+    _season_dataset_shas[key] = digest
+    while len(_season_dataset_shas) > _SEASON_DATASET_SHA_LIMIT:
+        _season_dataset_shas.pop(next(iter(_season_dataset_shas)))
+
+
+async def _idle_rotations_awaiting_anchor(
+    session: AsyncSession,
+    *,
+    probe: dict[UUID, ScoreAuditEntry],
+    settings: ContinualRetestSettings,
+    heartbeat: ValidatorHeartbeat | None,
+    bench_version: int,
+    now: datetime,
+) -> list[UUID]:
+    """Queued rotations the idle lane holds until the season's anchor pins.
+
+    Bounded by ``ROTATION_ANCHOR_GRACE`` and only with
+    ``idle_rotation_duel_seeds = on``, so the first re-scores of a season are
+    not spent on canonical seeds. Ordinary work has already declined the slot.
+    """
+    if settings.idle_rotation_duel_seeds != "on":
+        return []
+    queued = [
+        agent_id
+        for agent_id, entry in probe.items()
+        if entry.event == EVENT_SCORE_RETEST_QUEUED
+        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+        and int(entry.payload.get("bench_version", -1)) == bench_version
+    ]
+    if not queued:
+        return []
+    from ditto.api_server.dueling_seasons import open_season
+
+    held = await defer_for_season_anchor(
+        session,
+        settings=settings,
+        bench_version=bench_version,
+        protocol_version=heartbeat.protocol_version if heartbeat is not None else None,
+        season=await open_season(session, bench_version),
+        now=now,
+    )
+    return queued if held else []
 
 
 async def _pre_skip_promoted_pending_rotation_agents(
@@ -4744,6 +4799,15 @@ async def request_job(
                 # Operator score re-tests are idle-capacity backfill. Ordinary
                 # quorum scoring owns the slot whenever it has a candidate.
                 operator_probe = await _shared_retest_latest()
+                idle_settings = await _continual_settings(request)
+                held_rotations = await _idle_rotations_awaiting_anchor(
+                    session,
+                    probe=operator_probe,
+                    settings=idle_settings,
+                    heartbeat=heartbeat,
+                    bench_version=canonical_version,
+                    now=now,
+                )
                 ticket = await activate_next_score_retest(
                     session,
                     validator_hotkey=payload.validator_hotkey,
@@ -4758,12 +4822,34 @@ async def request_job(
                     slot_id=slot_id,
                     ttl=ticket_ttl,
                     prefetched_latest=operator_probe,
+                    skip_agent_ids=held_rotations,
                     eligible_non_reserved_slots=eligible_non_reserved_slots,
                     funded_slots=funded_slots,
                     active_slots=heartbeat_active_slots,
                     active_agent_ids=heartbeat_active_agents,
                     require_screened_image=(artifact_mode == "screened_only"),
                 )
+                if (
+                    ticket is not None
+                    and ticket.bench_version == canonical_version
+                    # The probe is read before the lock, so it can still say
+                    # QUEUED for a lease another poll issued. Only a ticket
+                    # promoted by this request may change its seed.
+                    and ticket.issued_at == now
+                    and (promoted := operator_probe.get(ticket.agent_id)) is not None
+                    and promoted.event == EVENT_SCORE_RETEST_QUEUED
+                    and promoted.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+                ):
+                    await seed_idle_rotation(
+                        session,
+                        ticket,
+                        settings=idle_settings,
+                        protocol_version=(
+                            heartbeat.protocol_version
+                            if heartbeat is not None
+                            else None
+                        ),
+                    )
             if ticket is None and source_backfill_rollout is not None:
                 # Once the inherited top ten is fully established on the new
                 # benchmark, an otherwise-idle compatible slot may help settle
@@ -4970,12 +5056,20 @@ async def request_job(
                 )
             if needs_dataset_sha:
                 assert ticket.seed is not None
-                ticket.dataset_sha256 = await lease_dataset_sha(
+                season_key = (ticket.bench_version, int(ticket.seed))
+                season_sha = (
+                    _season_dataset_shas.get(season_key)
+                    if season_binding is not None
+                    else None
+                )
+                ticket.dataset_sha256 = season_sha or await lease_dataset_sha(
                     request,
                     generator,
                     seed=ticket.seed,
                     bench_version=ticket.bench_version,
                 )
+                if season_binding is not None:
+                    _remember_season_dataset_sha(season_key, ticket.dataset_sha256)
             job = JobResponse(
                 **dueling_fields,
                 agent_id=agent.agent_id,

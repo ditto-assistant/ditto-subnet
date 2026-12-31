@@ -28595,6 +28595,12 @@ export interface components {
              */
             idle_retests_enabled: boolean;
             /**
+             * Idle Rotation Duel Seeds
+             * @default off
+             * @enum {string}
+             */
+            idle_rotation_duel_seeds: "off" | "shadow" | "on";
+            /**
              * Ledger Pin Mode
              * @default epoch
              * @enum {string}
