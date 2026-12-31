@@ -11474,6 +11474,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/submission-fees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Submission Fees
+         * @description Fees miners have paid, in TAO and in USD at the time of each payment.
+         */
+        get: operations["get_public_submission_fees_api_v1_public_submission_fees_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/submission-terms": {
         parameters: {
             query?: never;
@@ -51895,6 +51915,33 @@ export interface components {
             target_netuid: number;
         };
         /**
+         * PublicSubmissionFeeTotals
+         * @description Totals only: no payer, address or transaction.
+         */
+        PublicSubmissionFeeTotals: {
+            /** Amount Rao */
+            amount_rao: number;
+            /** Paid Uploads */
+            paid_uploads: number;
+            /** Unpriced Uploads */
+            unpriced_uploads: number;
+            /** Value At Payment Usd Micros */
+            value_at_payment_usd_micros: number;
+        };
+        /**
+         * PublicSubmissionFees
+         * @description Fees from agent uploads, generator uploads and paid readmissions.
+         */
+        PublicSubmissionFees: {
+            all_time: components["schemas"]["PublicSubmissionFeeTotals"];
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            last_30_days: components["schemas"]["PublicSubmissionFeeTotals"];
+        };
+        /**
          * PublicSubmissionImageBuild
          * @description Public-safe provenance for one attempt-bound miner image build.
          */
@@ -87369,6 +87416,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_submission_fees_api_v1_public_submission_fees_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicSubmissionFees"];
                 };
             };
         };

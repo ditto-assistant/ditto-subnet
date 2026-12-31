@@ -1059,6 +1059,11 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     )
 
     app.include_router(submission_terms_router, prefix="/api/v1")
+    from ditto.api_server.endpoints.public_submission_fees import (
+        router as public_submission_fees_router,
+    )
+
+    app.include_router(public_submission_fees_router, prefix="/api/v1")
     from ditto.api_server.endpoints.public_treasury_ledger import (
         admin_router as admin_treasury_ledger_router,
     )
