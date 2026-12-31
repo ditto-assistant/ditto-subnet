@@ -166,8 +166,8 @@ run "enabled_executor_shape" {
     error_message = "DITTO_EXECUTOR_BASE_URL is https://<hostname>/v1."
   }
   assert {
-    condition     = output.fast_executor_model == "ditto/qwen35-2b-codemode-executor-v1"
-    error_message = "DITTO_EXECUTOR_MODEL stays the served name the backend already uses."
+    condition     = output.fast_executor_model == "ditto/ditto-1-9b"
+    error_message = "DITTO_EXECUTOR_MODEL publishes the served name for the Ditto 1 9B main-agent executor."
   }
   assert {
     condition     = output.fast_executor_tools_head_model == "ditto/qwen3-emb-toolshead-v2" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-v2-r16-warm"
@@ -217,7 +217,7 @@ run "user_data_serves_the_contract" {
   }
   assert {
     condition = alltrue([for flag in [
-      "--served-model-name 'ditto/qwen35-2b-codemode-executor-v1'", "--max-model-len '16384'",
+      "--served-model-name 'ditto/ditto-1-9b'", "--max-model-len '16384'",
       "--max-num-seqs '64'",
       "--enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details",
       "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
