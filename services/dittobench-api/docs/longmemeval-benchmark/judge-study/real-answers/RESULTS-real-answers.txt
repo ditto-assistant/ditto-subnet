@@ -1,0 +1,107 @@
+answers: 1000  arms: 23  reference: openai/gpt-4o-2024-08-06@official (modal of 3)
+
+1. RESPONSE HEALTH
+arm                                               calls   err%  empty% unstable%
+deepseek/deepseek-v4.1-flash@budget                3000    0.0     2.0      3.20
+deepseek/deepseek-v4.1-flash@noreason              3000    0.0     0.0      0.70
+deepseek/deepseek-v4.1-flash@official              3000    0.0   100.0      0.00
+minimax/minimax-m3.1-flash@budget                  3000    0.0     0.5      1.60
+minimax/minimax-m3.1-flash@official                3000    0.0    38.6     16.80
+mistralai/mistral-large-4-0@official               3000    0.0   100.0      0.00
+moonshotai/kimi-k3@budget                          3000    0.0     0.3      1.10
+moonshotai/kimi-k3@noreason                        3000    0.0     0.0      0.70
+moonshotai/kimi-k3@official                        3000    0.0    53.2     60.90
+openai/gpt-4o-2024-08-06@budget                    3000    0.0     0.0      1.20
+openai/gpt-4o-2024-08-06@noreason                  3000    0.0     0.0      0.50
+openai/gpt-4o-2024-08-06@official                  3000    0.0     0.0      0.60
+openai/gpt-5.6-luna@budget                         3000    0.0     0.0      1.00
+openai/gpt-5.6-luna@noreason                       3000    0.0     0.0      1.10
+openai/gpt-5.6-luna@official                       3000    0.0     2.5      1.60
+openai/gpt-6-luna@budget                           3000    0.0     0.0      3.20
+openai/gpt-6-luna@noreason                         3000    0.0     0.0      2.60
+openai/gpt-6-luna@official                         3000    0.0    48.0     15.50
+qwen/qwen3.8-flash@budget                          3000    0.0     1.1      2.30
+qwen/qwen3.8-flash@noreason                        3000    0.0     0.0      0.50
+qwen/qwen3.8-flash@official                        3000    0.0   100.0      0.00
+z-ai/glm-5.3-flash@budget                          3000    0.0     1.1      3.00
+z-ai/glm-5.3-flash@official                        3000    0.0    92.8     17.70
+
+2. AGREEMENT WITH GPT-4o@official ON IDENTICAL ANSWERS
+arm                                                  n  agree%  kappa   yes%  knowledge- multi-sess single-ses single-ses single-ses temporal-r
+deepseek/deepseek-v4.1-flash@budget               1000    95.8  0.859   80.8        94.9       96.2       98.2       80.0       97.9       97.4
+deepseek/deepseek-v4.1-flash@noreason             1000    96.8  0.883   84.4        94.9       98.1      100.0       90.0       96.4       97.0
+deepseek/deepseek-v4.1-flash@official             1000    17.2 -0.000    0.0        19.2       23.7        5.4       25.0        9.3       16.9
+minimax/minimax-m3.1-flash@budget                 1000    96.8  0.886   83.6        96.2       97.7       99.1       86.7       96.4       97.7
+minimax/minimax-m3.1-flash@official               1000    73.7  0.423   56.7        84.0       68.4       94.6       25.0       88.6       67.3
+mistralai/mistral-large-4-0@official              1000    17.2 -0.000    0.0        19.2       23.7        5.4       25.0        9.3       16.9
+moonshotai/kimi-k3@budget                         1000    97.0  0.893   83.6        96.2       98.1       99.1       83.3       98.6       97.7
+moonshotai/kimi-k3@noreason                       1000    97.2  0.905   81.4        96.8       98.1       99.1       91.7       96.4       97.4
+moonshotai/kimi-k3@official                       1000    53.8  0.209   37.2        51.9       58.6       44.6       55.0       42.1       59.8
+openai/gpt-4o-2024-08-06@budget                   1000    99.4  0.979   82.8        99.4      100.0      100.0       98.3       98.6       99.2
+openai/gpt-4o-2024-08-06@noreason                 1000    99.8  0.993   83.0       100.0      100.0      100.0       96.7      100.0      100.0
+openai/gpt-4o-2024-08-06@official                 1000   100.0  1.000   82.8       100.0      100.0      100.0      100.0      100.0      100.0
+openai/gpt-5.6-luna@budget                        1000    96.5  0.873   84.3        94.2       97.0      100.0       90.0       97.1       97.0
+openai/gpt-5.6-luna@noreason                      1000    96.5  0.873   84.1        94.2       97.4       99.1       88.3       97.9       97.0
+openai/gpt-5.6-luna@official                      1000    95.7  0.849   82.7        94.2       97.0      100.0       78.3       97.9       96.2
+openai/gpt-6-luna@budget                          1000    95.6  0.848   82.0        94.2       96.2      100.0       70.0       98.6       98.1
+openai/gpt-6-luna@noreason                        1000    96.7  0.884   82.9        96.8       97.7      100.0       81.7       97.9       97.0
+openai/gpt-6-luna@official                        1000    66.5  0.336   49.3        81.4       60.2       75.9       25.0       75.7       64.7
+qwen/qwen3.8-flash@budget                         1000    96.4  0.875   82.4        95.5       97.0       99.1       86.7       98.6       96.2
+qwen/qwen3.8-flash@noreason                       1000    97.2  0.899   84.0        96.8       98.9      100.0       88.3       97.1       96.6
+qwen/qwen3.8-flash@official                       1000    17.2 -0.000    0.0        19.2       23.7        5.4       25.0        9.3       16.9
+z-ai/glm-5.3-flash@budget                         1000    97.5  0.912   83.1        96.8       98.5       99.1       91.7       97.1       97.7
+z-ai/glm-5.3-flash@official                       1000    18.8  0.007    1.6        23.1       24.1        6.2       25.0       12.1       18.4
+
+3. GPT-4o@official TODAY vs THE ORIGINAL 4o VERDICTS (2026-12-14, same answers)
+n=1000 agree=99.40%  kappa=0.979
+
+4. SYSTEM SCORES BY JUDGE (accuracy on the answers the arm labelled)
+arm                                                prod    cpm    gap paired n  order
+deepseek/deepseek-v4.1-flash@budget                86.4   75.2  +11.2      500  prod>cpm
+deepseek/deepseek-v4.1-flash@noreason              90.2   78.6  +11.6      500  prod>cpm
+deepseek/deepseek-v4.1-flash@official               0.0    0.0   +0.0      500 cpm>=prod
+minimax/minimax-m3.1-flash@budget                  89.2   78.0  +11.2      500  prod>cpm
+minimax/minimax-m3.1-flash@official                60.6   52.8   +7.8      500  prod>cpm
+mistralai/mistral-large-4-0@official                0.0    0.0   +0.0      500 cpm>=prod
+moonshotai/kimi-k3@budget                          89.2   78.0  +11.2      500  prod>cpm
+moonshotai/kimi-k3@noreason                        87.4   75.4  +12.0      500  prod>cpm
+moonshotai/kimi-k3@official                        37.2   37.2   +0.0      500 cpm>=prod
+openai/gpt-4o-2024-08-06@budget                    88.2   77.4  +10.8      500  prod>cpm
+openai/gpt-4o-2024-08-06@noreason                  88.4   77.6  +10.8      500  prod>cpm
+openai/gpt-4o-2024-08-06@official                  88.4   77.2  +11.2      500  prod>cpm
+openai/gpt-5.6-luna@budget                         89.8   78.8  +11.0      500  prod>cpm
+openai/gpt-5.6-luna@noreason                       89.6   78.6  +11.0      500  prod>cpm
+openai/gpt-5.6-luna@official                       88.4   77.0  +11.4      500  prod>cpm
+openai/gpt-6-luna@budget                           87.2   76.8  +10.4      500  prod>cpm
+openai/gpt-6-luna@noreason                         88.8   77.0  +11.8      500  prod>cpm
+openai/gpt-6-luna@official                         54.0   44.6   +9.4      500  prod>cpm
+qwen/qwen3.8-flash@budget                          88.4   76.4  +12.0      500  prod>cpm
+qwen/qwen3.8-flash@noreason                        90.0   78.0  +12.0      500  prod>cpm
+qwen/qwen3.8-flash@official                         0.0    0.0   +0.0      500 cpm>=prod
+z-ai/glm-5.3-flash@budget                          88.4   77.8  +10.6      500  prod>cpm
+z-ai/glm-5.3-flash@official                         1.8    1.4   +0.4      500  prod>cpm
+
+5. TEMPORAL-REASONING: where the arm and 4o disagree, which way
+deepseek/deepseek-v4.1-flash@budget              n= 266  arm yes / 4o no:   3   arm no / 4o yes:   4
+deepseek/deepseek-v4.1-flash@noreason            n= 266  arm yes / 4o no:   6   arm no / 4o yes:   2
+deepseek/deepseek-v4.1-flash@official            n= 266  arm yes / 4o no:   0   arm no / 4o yes: 221
+minimax/minimax-m3.1-flash@budget                n= 266  arm yes / 4o no:   4   arm no / 4o yes:   2
+minimax/minimax-m3.1-flash@official              n= 266  arm yes / 4o no:   1   arm no / 4o yes:  86
+mistralai/mistral-large-4-0@official             n= 266  arm yes / 4o no:   0   arm no / 4o yes: 221
+moonshotai/kimi-k3@budget                        n= 266  arm yes / 4o no:   4   arm no / 4o yes:   2
+moonshotai/kimi-k3@noreason                      n= 266  arm yes / 4o no:   2   arm no / 4o yes:   5
+moonshotai/kimi-k3@official                      n= 266  arm yes / 4o no:   1   arm no / 4o yes: 106
+openai/gpt-4o-2024-08-06@budget                  n= 266  arm yes / 4o no:   1   arm no / 4o yes:   1
+openai/gpt-4o-2024-08-06@noreason                n= 266  arm yes / 4o no:   0   arm no / 4o yes:   0
+openai/gpt-4o-2024-08-06@official                n= 266  arm yes / 4o no:   0   arm no / 4o yes:   0
+openai/gpt-5.6-luna@budget                       n= 266  arm yes / 4o no:   6   arm no / 4o yes:   2
+openai/gpt-5.6-luna@noreason                     n= 266  arm yes / 4o no:   6   arm no / 4o yes:   2
+openai/gpt-5.6-luna@official                     n= 266  arm yes / 4o no:   6   arm no / 4o yes:   4
+openai/gpt-6-luna@budget                         n= 266  arm yes / 4o no:   3   arm no / 4o yes:   2
+openai/gpt-6-luna@noreason                       n= 266  arm yes / 4o no:   6   arm no / 4o yes:   2
+openai/gpt-6-luna@official                       n= 266  arm yes / 4o no:   0   arm no / 4o yes:  94
+qwen/qwen3.8-flash@budget                        n= 266  arm yes / 4o no:   4   arm no / 4o yes:   6
+qwen/qwen3.8-flash@noreason                      n= 266  arm yes / 4o no:   6   arm no / 4o yes:   3
+qwen/qwen3.8-flash@official                      n= 266  arm yes / 4o no:   0   arm no / 4o yes: 221
+z-ai/glm-5.3-flash@budget                        n= 266  arm yes / 4o no:   4   arm no / 4o yes:   2
+z-ai/glm-5.3-flash@official                      n= 266  arm yes / 4o no:   0   arm no / 4o yes: 217
