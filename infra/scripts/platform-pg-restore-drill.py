@@ -266,11 +266,23 @@ def stream_restore(source, identity, container, command):
             decrypt.wait()
 
 
-def drill(directory):
+def connect(directory, source):
+    """Open the copy under test. The mirror drill never touches the primary."""
+    if source == "primary":
+        return backup.S3(directory)
+    if source != "mirror":
+        raise ValueError("unknown backup source")
+    config = backup.load_mirror_config(directory)
+    if config is None:
+        raise RuntimeError("the mirror is not configured")
+    return backup.mirror_client(directory, config)
+
+
+def drill(directory, source="primary"):
     os.umask(0o077)
     report("list-backups")
     print(f"Runner free disk bytes: {shutil.disk_usage(directory).free}", flush=True)
-    s3 = backup.S3(directory)
+    s3 = connect(directory, source)
     identity = backup.protected_file(directory, "age-identity")
     objects = s3.list("daily/")
     candidates = []
@@ -476,7 +488,8 @@ def drill(directory):
         compare_counts(manifest["row_counts"], restored["row_counts"])
         # Only an aggregate result, never a dump, role hash or row data.
         print(
-            "Platform PostgreSQL restore drill passed: schema and 3 core counts match"
+            f"Platform PostgreSQL restore drill passed ({source} copy): "
+            "schema and 3 core counts match"
         )
     finally:
         report("remove-isolated-database")
@@ -490,7 +503,10 @@ def drill(directory):
 
 if __name__ == "__main__":
     try:
-        drill(Path(os.environ["PG_RESTORE_DIRECTORY"]))
+        drill(
+            Path(os.environ["PG_RESTORE_DIRECTORY"]),
+            os.environ.get("PG_RESTORE_SOURCE", "primary"),
+        )
     except Exception:
         print(
             "Platform PostgreSQL restore drill FAILED; private details withheld",

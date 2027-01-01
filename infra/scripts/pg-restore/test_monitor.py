@@ -417,8 +417,14 @@ class WorkflowTest(unittest.TestCase):
         self.monitor = (directory / "platform-pg-backup-monitor.yml").read_text()
 
     def test_run_names_and_cron_agree(self):
+        run_name = self.runner[: self.runner.index("\non:\n")]
+        self.assertIn(f"&& '{monitor.CHECK_TITLE}'\n", run_name)
+        self.assertIn(f"|| '{monitor.DRILL_TITLE}' }}}}", run_name)
+        # A mirror drill must never satisfy, or fail, the primary drill alert.
         self.assertIn(
-            f"'{monitor.CHECK_TITLE}' || '{monitor.DRILL_TITLE}'", self.runner
+            "|| inputs.task == 'restore-mirror' "
+            "&& 'Platform PostgreSQL mirror restore drill'",
+            run_name,
         )
         cron = "40 1,7,13,19 * * *"
         self.assertIn(f'- cron: "{cron}"', self.runner)

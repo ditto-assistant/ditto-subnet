@@ -23,7 +23,7 @@ and this table together.
 | Restore drill | Every Sunday at 08:17 UTC: a full restore into an isolated database |
 | Who is alerted | The owner, Peyton-Spencer, by an assigned GitHub issue, and the private operations Slack channel once its webhook is configured |
 | Backup key lifetime | One year, renewed every year. Current keys: created 2026-12-24, expire 2027-12-24 |
-| Second copy of the encrypted backup | Not in place. The mirror to another provider is still open in [#3716](https://github.com/ditto-assistant/ditto-subnet/pull/3716) |
+| Second copy of the encrypted backup | Not in place. The code is ready but disabled; see [Off-provider mirror](#off-provider-mirror) |
 
 Evidence: runs of `platform-pg-restore-drill.yml` (check and drill), runs of
 `platform-pg-backup-monitor.yml`, closed alert issues, and the incident record at
@@ -296,6 +296,58 @@ then approve cutover separately. Never restore directly over production as a
 test. Shred any plaintext staging copies; remove the disposable DB and identity
 copies on success and failure. Preserve encrypted evidence for recovery.
 
+## Off-provider mirror
+
+Optional and **disabled** (`postgres_backup_mirror_enabled: false`). When enabled,
+the database host uploads the same encrypted objects to a second S3-compatible
+provider after the Hippius upload. It exists for the case where Hippius or its
+keys fail, so nothing in the mirror path uses a Hippius credential.
+
+- The mirror is attempted even when the primary upload fails, and any mirror
+  problem, including an unreadable `mirror.json`, leaves the primary backup and
+  its `last_success` marker intact. `last_mirror_success` records mirror copies.
+- With `postgres_backup_mirror_required: true` (default) a failed mirror copy still
+  makes the backup service exit non-zero: `FAILED (primary=ok mirror=http-403)`.
+- The host never lists or deletes in the mirror. A stolen writer key, or a bug in
+  retention, must not be able to destroy both copies.
+
+Activation needs owner authorization at each step:
+
+1. Create a private bucket at the second provider with versioning, **object lock**
+   (at least 30 days) and a lifecycle rule that expires objects after that. A
+   write-only key can still overwrite a name, so versioning and the lock are what
+   protect old copies. Lifecycle may expire `daily/` sooner than `monthly/`.
+2. Create two keys limited to that bucket. **Writer**: write, multipart, and read
+   metadata (the upload checks the stored size). No delete, no lifecycle, no
+   object-lock bypass. **Reader**: list and read only. Prove with a synthetic
+   object that the writer cannot delete it.
+3. Through a reviewed change to the `gcp-subnet-recovery` root and
+   `check-subnet-recovery-plan.py`, add four empty secrets,
+   `platform-pg-backup-mirror-{access-key-id,secret-access-key}` (writer) and
+   `platform-pg-backup-mirror-reader-{access-key-id,secret-access-key}`, and grant
+   the restore identity access to the reader pair only. Apply it, then add versions.
+4. Set the `prod` environment variables `PG_BACKUP_MIRROR_ENDPOINT`,
+   `PG_BACKUP_MIRROR_BUCKET` and `PG_BACKUP_MIRROR_REGION`. Set the matching
+   `postgres_backup_mirror_*` host settings, enable the mirror, and converge
+   `gcp-platform-pg-backup.yml --limit ditto-pg-platform`.
+5. Start `ditto-postgres-backup.service` once and confirm `last_mirror_success`.
+   Then restore from the mirror. An unrestored copy does not count as a backup:
+
+   ```sh
+   gh workflow run platform-pg-restore-drill.yml -f task=restore-mirror
+   ```
+
+6. Add the mirror keys to `key-expiry.json` and `KEY_NAMES` in `monitor.py` if they
+   expire.
+
+Not covered yet: the monitor does not watch the mirror. A mirror failure shows only
+in the host journal and in a dispatched `restore-mirror` run, which has its own
+run name and never counts as a primary drill. Schedule that drill as part of
+activation.
+
+To recover from the mirror by hand, follow "Restore from Hippius" with the mirror
+reader key; names, manifests and encryption are identical.
+
 ## Rotation and rollback
 
 ### Yearly Hippius key rotation
@@ -419,5 +471,4 @@ passed.
 - Keys now last one year, with notices 45, 14 and 7 days before expiry.
 - Platform deploys now load changed settings and fail if a running API process
   does not have them, so a rotated reader key cannot be left unused.
-- Still open: a mirror of the encrypted backup at a second provider
-  ([#3716](https://github.com/ditto-assistant/ditto-subnet/pull/3716)).
+- Still open: turning on the [off-provider mirror](#off-provider-mirror).

@@ -13,3 +13,20 @@ postgres_backup_secret_ids:
   age-recipient: platform-pg-backup-age-recipient
 
 postgres_backup_secret_project: ditto-subnet
+
+# Optional off-provider encrypted DR mirror (e.g., Backblaze B2 or GCS S3-interop).
+# Disabled by default. Refuses Hippius endpoints so DR stays off-provider.
+# The writer key must NOT be able to delete objects: the backup host never lists
+# or deletes there, and the bucket's own lifecycle and object lock own retention.
+# Activation: infra/docs/platform-postgres-backup-restore.md, "Off-provider mirror".
+# required: a failed mirror copy fails the backup service (the primary copy is
+# still kept and recorded). false only logs it.
+postgres_backup_mirror_enabled: false
+postgres_backup_mirror_label: off-provider-dr
+postgres_backup_mirror_endpoint: ""
+postgres_backup_mirror_bucket: ""
+postgres_backup_mirror_region: auto
+postgres_backup_mirror_required: true
+postgres_backup_mirror_secret_ids:
+  mirror-access-key-id: platform-pg-backup-mirror-access-key-id
+  mirror-secret-access-key: platform-pg-backup-mirror-secret-access-key

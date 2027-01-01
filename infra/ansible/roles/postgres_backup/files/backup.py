@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
@@ -126,22 +127,79 @@ def protected_file(directory, name):
     return file
 
 
+class S3OperationError(RuntimeError):
+    """Redacted storage error: target label, operation and HTTP status only."""
+
+    def __init__(self, label, op, status_code):
+        self.status_code = status_code
+        super().__init__(f"{label} {op} failed (http-{status_code})")
+
+
+def load_mirror_config(directory):
+    """Read the optional off-provider mirror settings. The file holds no secret."""
+    config_file = directory / "mirror.json"
+    if not config_file.exists():
+        return None
+    protected_file(directory, "mirror.json")
+    raw = json.loads(config_file.read_text())
+    if not isinstance(raw, dict):
+        raise RuntimeError("invalid mirror configuration")
+    endpoint = str(raw.get("endpoint", "")).strip()
+    bucket = str(raw.get("bucket", "")).strip()
+    region = str(raw.get("region", "auto")).strip() or "auto"
+    label = str(raw.get("label", "mirror")).strip() or "mirror"
+    required = raw.get("required", True)
+    if not isinstance(required, bool):
+        raise RuntimeError("mirror required must be a boolean")
+    if not endpoint.startswith("https://"):
+        raise RuntimeError("mirror endpoint must use https")
+    if "hippius.com" in endpoint.lower():
+        raise RuntimeError("off-provider DR mirror must not target Hippius")
+    if not bucket or "/" in bucket or " " in bucket:
+        raise RuntimeError("invalid mirror bucket")
+    # Also refuses any credential field.
+    if not set(raw) <= {"endpoint", "bucket", "region", "label", "required"}:
+        raise RuntimeError("mirror.json contains unexpected keys")
+    return {
+        "endpoint": endpoint.rstrip("/"),
+        "bucket": bucket,
+        "region": region,
+        "label": label,
+        "required": required,
+    }
+
+
 class S3:
     """Presign every operation; never emit the URL, response body, or credentials."""
 
-    def __init__(self, directory):
+    bucket = BUCKET
+    label = "Hippius"
+
+    def __init__(
+        self,
+        directory,
+        *,
+        bucket=BUCKET,
+        endpoint=ENDPOINT,
+        region="decentralized",
+        label="Hippius",
+        access_key_file="access-key-id",
+        secret_key_file="secret-access-key",
+    ):
         import boto3
         import requests
         from botocore.config import Config
 
+        self.bucket = bucket
+        self.label = label
         self.client = boto3.client(
             "s3",
-            endpoint_url=ENDPOINT,
-            region_name="decentralized",
-            aws_access_key_id=protected_file(directory, "access-key-id")
+            endpoint_url=endpoint,
+            region_name=region,
+            aws_access_key_id=protected_file(directory, access_key_file)
             .read_text()
             .strip(),
-            aws_secret_access_key=protected_file(directory, "secret-access-key")
+            aws_secret_access_key=protected_file(directory, secret_key_file)
             .read_text()
             .strip(),
             config=Config(
@@ -157,15 +215,16 @@ class S3:
     def request(self, op, method, params, **kwargs):
         url = self.client.generate_presigned_url(
             op,
-            Params={"Bucket": BUCKET, **params},
+            Params={"Bucket": self.bucket, **params},
             ExpiresIn=300,
         )
         response = self.http.request(
             method, url, timeout=(30, 300), allow_redirects=False, **kwargs
         )
         if response.status_code >= 300:
+            code = response.status_code
             response.close()
-            raise RuntimeError("Hippius operation failed")
+            raise S3OperationError(self.label, op, code)
         return response
 
     def list(self, prefix):
@@ -192,9 +251,9 @@ class S3:
                 return objects
             token = fields.get("NextContinuationToken")
             if not token or token in seen:
-                raise RuntimeError("incomplete Hippius inventory")
+                raise RuntimeError("incomplete storage inventory")
             seen.add(token)
-        raise RuntimeError("Hippius inventory exceeded bound")
+        raise RuntimeError("storage inventory exceeded bound")
 
     def upload(self, key, file):
         size = file.stat().st_size
@@ -281,6 +340,19 @@ class S3:
             pass
 
 
+def mirror_client(directory, config):
+    """Client for the off-provider mirror, using only the mirror's own key pair."""
+    return S3(
+        directory,
+        bucket=config["bucket"],
+        endpoint=config["endpoint"],
+        region=config["region"],
+        label=config["label"],
+        access_key_file="mirror-access-key-id",
+        secret_key_file="mirror-secret-access-key",
+    )
+
+
 def encrypted_dump(command, recipient_file, destination):
     # The public recipient is read from a protected file by age, never argv.
     with destination.open("wb") as output:
@@ -303,6 +375,51 @@ def encrypted_dump(command, recipient_file, destination):
             if dump.poll() is None:
                 dump.terminate()
                 dump.wait()
+
+
+def ship(target, prefixes, started, files):
+    for prefix in prefixes:
+        base = prefix + started.strftime("%Y/%m/%d/")
+        # Manifest is the commit marker, always uploaded/verified last.
+        for file in files:
+            target.upload(base + file.name, file)
+
+
+def prune(target):
+    inventory = target.list("daily/") + target.list("monthly/")
+    for key in retention_keys([item["key"] for item in inventory]):
+        target.delete(key)
+
+
+def ship_to_mirror(directory, prefixes, started, files):
+    """Copy this run to the mirror, if configured. Never list or delete there.
+
+    The mirror key must not be able to delete: retention belongs to the bucket.
+    Returns (state, blocking); state is a redacted tag. A mirror that cannot be
+    configured is blocking, because its own `required` flag is unknown.
+    """
+    required = True
+    try:
+        config = load_mirror_config(directory)
+        if config is None:
+            return "disabled", False
+        required = config["required"]
+        ship(mirror_client(directory, config), prefixes, started, files)
+    except Exception as error:
+        return error_tag(error), required
+    return "ok", False
+
+
+def mark_success(state, name, manifest_digest):
+    pending = state / f"{name}.pending"
+    pending.write_text(f"{int(utcnow().timestamp())} {manifest_digest}\n")
+    pending.replace(state / name)
+
+
+def error_tag(error):
+    if isinstance(error, S3OperationError):
+        return f"http-{error.status_code}"
+    return type(error).__name__
 
 
 def backup(
@@ -405,33 +522,52 @@ def backup(
             manifest_file = staging / f"manifest-{stamp}.json"
             manifest_file.write_text(json.dumps(manifest, sort_keys=True) + "\n")
             prefixes = ["daily/"] + (["monthly/"] if started.day == 1 else [])
-            for prefix in prefixes:
-                base = prefix + started.strftime("%Y/%m/%d/")
-                # Manifest is the commit marker, always uploaded/verified last.
-                for file in (dump, globals_file, manifest_file):
-                    s3.upload(base + file.name, file)
-            inventory = s3.list("daily/") + s3.list("monthly/")
-            for key in retention_keys([item["key"] for item in inventory]):
-                s3.delete(key)
+            files = (dump, globals_file, manifest_file)
+
+            primary = "ok"
+            try:
+                ship(s3, prefixes, started, files)
+                prune(s3)
+            except Exception as error:
+                primary = error_tag(error)
+            # The mirror is attempted even when the primary fails (an expired
+            # primary key is what it is for), and never stops the primary.
+            mirror, mirror_blocks = ship_to_mirror(directory, prefixes, started, files)
+
             state.mkdir(mode=0o700, exist_ok=True)
-            pending = state / "last_success.pending"
-            pending.write_text(f"{int(utcnow().timestamp())} {sha256(manifest_file)}\n")
-            pending.replace(state / "last_success")
+            digest = sha256(manifest_file)
+            if primary == "ok":
+                mark_success(state, "last_success", digest)
+            if mirror == "ok":
+                mark_success(state, "last_mirror_success", digest)
+            if primary != "ok" or mirror_blocks:
+                raise BackupIncomplete(f"primary={primary} mirror={mirror}")
+            if mirror not in ("ok", "disabled"):
+                print(f"ditto-pg-backup: mirror skipped ({mirror})", file=sys.stderr)
     finally:
         if transaction.poll() is None:
             transaction.terminate()
             transaction.wait()
 
 
+class BackupIncomplete(RuntimeError):
+    """A copy failed. The message is only fixed words and redacted tags."""
+
+
+class BackupInterrupted(BaseException):
+    """SIGTERM. Not an Exception, so a failed-copy handler cannot swallow it."""
+
+
 if __name__ == "__main__":
 
     def interrupted(_signum, _frame):
-        raise RuntimeError("backup interrupted")
+        raise BackupInterrupted
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
         backup()
-    except Exception:
+    except (Exception, BackupInterrupted) as error:
         # Provider exceptions can carry presigned URLs or globals password hashes.
-        print("ditto-pg-backup: FAILED", file=__import__("sys").stderr)
+        tag = str(error) if isinstance(error, BackupIncomplete) else error_tag(error)
+        print(f"ditto-pg-backup: FAILED ({tag})", file=sys.stderr)
         raise SystemExit(1) from None
