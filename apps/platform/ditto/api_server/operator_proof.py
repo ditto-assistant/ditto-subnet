@@ -18,6 +18,8 @@ from typing import Literal
 
 from fastapi import HTTPException, Request
 
+from ditto.api_server.route_template import matched_route_template
+
 logger = logging.getLogger(__name__)
 
 OperatorProofOutcome = Literal["verified", "missing", "invalid", "unavailable"]
@@ -79,6 +81,6 @@ async def observe_operator_proof(request: Request) -> OperatorIdentity:
         "operator proof %s for %s %s",
         identity.outcome,
         request.method,
-        request.scope["route"].path,
+        matched_route_template(request),
     )
     return identity

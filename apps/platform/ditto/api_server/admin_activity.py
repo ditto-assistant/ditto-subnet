@@ -12,7 +12,6 @@ from contextlib import suppress
 from uuid import UUID
 
 from fastapi import Request
-from fastapi.routing import iter_route_contexts
 from pydantic import BaseModel, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -32,6 +31,7 @@ from ditto.api_models.screener_review_settings import ScreenerReviewSettings
 from ditto.api_models.track_share_settings import TrackShareSettings
 from ditto.api_models.treasury_settings import TreasurySettings, public_wallet_address
 from ditto.api_models.validator_slot_settings import ValidatorSlotSettings
+from ditto.api_server.route_template import matched_route_template
 from ditto.db.models import AdminActivity, AdminActivityOutcome
 
 logger = logging.getLogger(__name__)
@@ -376,23 +376,6 @@ def _session_maker(request: Request):
     )
 
 
-def _matched_template(request: Request) -> str:
-    """The full path template of the matched route, include prefixes and all.
-
-    ``scope["route"]`` is the route as its own router declared it, so its path
-    lacks the ``/api/v1`` that ``include_router`` added. The audit log and
-    ``public_details`` are both keyed by the full template.
-    """
-    route = request.scope["route"]
-    for context in iter_route_contexts(request.app.routes):
-        if context.original_route is route and context.path_regex.match(
-            request.scope["path"]
-        ):
-            assert context.path is not None
-            return context.path
-    raise RuntimeError("the matched admin route is not registered on this app")
-
-
 async def begin_admin_activity(request: Request) -> None:
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
@@ -403,7 +386,7 @@ async def begin_admin_activity(request: Request) -> None:
     except (ValueError, UnicodeDecodeError):
         body = {}
     # Use the matched template, never a URL containing arbitrary private identifiers.
-    action = _matched_template(request)
+    action = matched_route_template(request)
     details = public_details(action, body)
     details.update(public_details(action, request.path_params))
     authenticated_actor = getattr(request.state, "authenticated_admin_actor", None)
