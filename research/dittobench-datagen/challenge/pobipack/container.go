@@ -304,6 +304,46 @@ type containerSetting struct {
 	peopleMode bool
 }
 
+func dealContainerNames(r *rand.Rand, stock map[string][]string, key string, from []string, k int) ([]string, error) {
+	if _, ok := stock[key]; !ok {
+		s := append([]string(nil), from...)
+		shuffle(r, s)
+		stock[key] = s
+	}
+	s := stock[key]
+	if len(s) < k {
+		// Refill with modifier-qualified names that are strictly distinct
+		// from the remaining stock and from each other in this refill.
+		seen := make(map[string]bool, len(s)+len(from)*len(containerAdjs))
+		for _, v := range s {
+			seen[v] = true
+		}
+		extra := make([]string, 0, len(from))
+		for _, v := range from {
+			var cands []string
+			for _, adj := range containerAdjs {
+				nm := adj + " " + v
+				if !seen[nm] {
+					cands = append(cands, nm)
+				}
+			}
+			if len(cands) == 0 {
+				continue
+			}
+			chosen := pick(r, cands)
+			seen[chosen] = true
+			extra = append(extra, chosen)
+		}
+		shuffle(r, extra)
+		s = append(s, extra...)
+		if len(s) < k {
+			return nil, fmt.Errorf("container: stock %s exhausted (%d remaining, need %d)", key, len(s), k)
+		}
+	}
+	stock[key] = s[k:]
+	return s[:k], nil
+}
+
 func buildContainerChunk(seed, userID string, n int) ([]rawPair, []rawCase, error) {
 	if n <= 0 {
 		return nil, nil, nil
@@ -317,37 +357,44 @@ func buildContainerChunk(seed, userID string, n int) ([]rawPair, []rawCase, erro
 	usedSite := map[string]bool{}
 	stock := map[string][]string{}
 	deal := func(key string, from []string, k int) ([]string, error) {
-		if _, ok := stock[key]; !ok {
-			s := append([]string(nil), from...)
-			shuffle(r, s)
-			stock[key] = s
-		}
-		s := stock[key]
-		if len(s) < k {
-			// Refill with a distinct modifier prefix if a single user runs up to 20 tales.
-			extra := make([]string, 0, len(from))
-			for _, v := range from {
-				extra = append(extra, pick(r, containerAdjs)+" "+v)
-			}
-			shuffle(r, extra)
-			s = append(s, extra...)
-		}
-		stock[key] = s[k:]
-		return s[:k], nil
+		return dealContainerNames(r, stock, key, from, k)
 	}
-	nextSite := func(sc containerSetting) string {
-		for {
-			var name string
+	siteDecks := map[string][]string{}
+	nextSite := func(sc containerSetting) (string, error) {
+		deckKey := sc.key
+		if len(sc.sites) == 0 {
+			deckKey = ":people"
+		}
+		deck, ok := siteDecks[deckKey]
+		if !ok {
 			if len(sc.sites) > 0 {
-				name = pick(r, containerSitePrefixes) + " " + pick(r, sc.sites)
+				deck = make([]string, 0, len(containerSitePrefixes)*len(sc.sites))
+				for _, p := range containerSitePrefixes {
+					for _, s := range sc.sites {
+						deck = append(deck, p+" "+s)
+					}
+				}
 			} else {
-				name = pick(r, containerGiven) + " " + pick(r, containerFamily)
+				deck = make([]string, 0, len(containerGiven)*len(containerFamily))
+				for _, g := range containerGiven {
+					for _, f := range containerFamily {
+						deck = append(deck, g+" "+f)
+					}
+				}
 			}
+			shuffle(r, deck)
+		}
+		for len(deck) > 0 {
+			name := deck[len(deck)-1]
+			deck = deck[:len(deck)-1]
 			if !usedSite[name] {
 				usedSite[name] = true
-				return name
+				siteDecks[deckKey] = deck
+				return name, nil
 			}
 		}
+		siteDecks[deckKey] = nil
+		return "", fmt.Errorf("container: setting %s exhausted unique site names", sc.key)
 	}
 
 	type tale struct {
@@ -391,7 +438,10 @@ func buildContainerChunk(seed, userID string, n int) ([]rawPair, []rawCase, erro
 		var allSites []string
 		for _, e := range plan.events {
 			if e.Act == ContainerShift {
-				sn := nextSite(sc)
+				sn, err := nextSite(sc)
+				if err != nil {
+					return nil, nil, err
+				}
 				siteNames[e.Site] = sn
 				allSites = append(allSites, sn)
 			}
@@ -466,7 +516,7 @@ func buildContainerChunk(seed, userID string, n int) ([]rawPair, []rawCase, erro
 		if len(sc.sites) == 0 {
 			qForms = containerWherePerson
 		}
-		qText := capFirst(spinPick(r, containerAskLeads, nil) + spinPick(r, qForms, map[string]string{"x": things[0]}))
+		qText := capFirst(spinPick(r, containerAskLeads, nil) + " " + spinPick(r, qForms, map[string]string{"x": things[0]}))
 		tales = append(tales, &tale{
 			plan:     plan,
 			lines:    lines,

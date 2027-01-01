@@ -355,17 +355,33 @@ func buildErrataChunk(seed, userID string, n int) ([]rawPair, []rawCase, error) 
 			short[s] = "the " + c + " " + s
 		}
 		values := make([]string, 0, 16)
-		for len(values) < 16 {
-			var v string
-			if sc.held {
-				v = pick(r, errataFirstNames) + " " + pick(r, errataLastNames)
-			} else {
-				v = pick(r, errataPlaceNames) + " " + pick(r, sc.kinds)
+		var candidates []string
+		if sc.held {
+			for _, first := range errataFirstNames {
+				for _, last := range errataLastNames {
+					v := first + " " + last
+					if !takenVals[v] {
+						candidates = append(candidates, v)
+					}
+				}
 			}
-			if !takenVals[v] {
-				takenVals[v] = true
-				values = append(values, v)
+		} else {
+			for _, place := range errataPlaceNames {
+				for _, kind := range sc.kinds {
+					v := place + " " + kind
+					if !takenVals[v] {
+						candidates = append(candidates, v)
+					}
+				}
 			}
+		}
+		if len(candidates) < 16 {
+			return nil, nil, fmt.Errorf("errata: scene %s exhausted values at story %d", sc.name, i)
+		}
+		shuffle(r, candidates)
+		for _, v := range candidates[:16] {
+			takenVals[v] = true
+			values = append(values, v)
 		}
 
 		// ~25% negative-control cases (amend targets an unrelated spare item).
@@ -461,7 +477,7 @@ func buildErrataChunk(seed, userID string, n int) ([]rawPair, []rawCase, error) 
 		if st.sc.held {
 			qForms = errataAskHeld
 		}
-		qText := capFirst(spinPick(r, errataAskLeads, nil) + spinPick(r, qForms, map[string]string{"s": st.full[st.ask]}))
+		qText := capFirst(spinPick(r, errataAskLeads, nil) + " " + spinPick(r, qForms, map[string]string{"s": st.full[st.ask]}))
 		cases = append(cases, rawCase{
 			questionType: fmt.Sprintf("pobi-errata-%s-hop%d", opLabels[st.op], st.hops),
 			question:     qText,

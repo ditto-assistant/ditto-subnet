@@ -597,3 +597,241 @@ func TestBuriedAsideInvariantsAndCouncilFixes(t *testing.T) {
 		t.Fatalf("expected many buried asides past char 450 (cutoff removed), only %d/%d", past450, len(pack.Cases))
 	}
 }
+
+func TestReviewFixHusbandGenderNeutral(t *testing.T) {
+	for _, rel := range mhRelations {
+		if rel.Label != "husband" {
+			continue
+		}
+		for _, phrase := range rel.LinkPhrase {
+			if strings.Contains(strings.ToLower(phrase), "her husband") {
+				t.Fatalf("husband link phrase assumes female partner: %q", phrase)
+			}
+		}
+	}
+	pack, err := GenerateFamily(requestAt(1101, 40, challenge.GradingBenchVersionV20), FamilyMultiHop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range pack.MemoryWaves {
+		for _, pr := range w.Pairs {
+			if strings.Contains(strings.ToLower(pr.Prompt), "(her husband)") {
+				t.Fatalf("pair %s contains gender-assuming husband phrase: %q", pr.PairID, pr.Prompt)
+			}
+		}
+	}
+}
+
+func TestReviewFixMultiHopFallbackGlobalDisjoint(t *testing.T) {
+	// 20 cases on one user draws >100 people, forcing fallback synthesis past
+	// the 64-person base pool. Every root/link person must remain globally
+	// non-overlapping across all chains.
+	pairs, cases, err := buildMultiHopChunk(seedHex(1102), "user-1", 20)
+	if err != nil {
+		t.Fatalf("buildMultiHopChunk(20): %v", err)
+	}
+	if len(cases) != 20 || len(pairs) == 0 {
+		t.Fatalf("unexpected chunk size: cases=%d pairs=%d", len(cases), len(pairs))
+	}
+	// Extract distinct chain roots from questions and verify pairwise disjointness.
+	rootRe := regexp.MustCompile(`([A-Z][a-z]+ [A-Z][A-Za-z]+)'s `)
+	var roots []string
+	seen := map[string]bool{}
+	for _, c := range cases {
+		m := rootRe.FindStringSubmatch(c.question)
+		if len(m) < 2 {
+			continue
+		}
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			roots = append(roots, m[1])
+		}
+	}
+	for i := 0; i < len(roots); i++ {
+		for j := i + 1; j < len(roots); j++ {
+			if mhOverlaps(roots[i], roots[j]) {
+				t.Fatalf("multi-hop roots overlap: %q vs %q", roots[i], roots[j])
+			}
+		}
+	}
+}
+
+func TestReviewFixErrataExhaustionReturnsError(t *testing.T) {
+	// 64 stories on one user visits each of the 8 scenes 8 times. Non-held
+	// scenes have 40*3 = 120 unique values, so the 8th story (needing 16*8 = 128)
+	// must return a clean exhaustion error rather than looping forever.
+	_, _, err := buildErrataChunk(seedHex(1103), "user-1", 64)
+	if err == nil {
+		t.Fatal("expected exhaustion error for buildErrataChunk(n=64), got nil")
+	}
+}
+
+func TestReviewFixCounterfactualRaiseExtremaInvariance(t *testing.T) {
+	for s := 0; s < 15; s++ {
+		r := cfDraw{Rand: stream(seedHex(1110+s), "cf-raise-extrema")}
+		r.divide()
+		for _, high := range []bool{false, true} {
+			for _, compact := range []bool{false, true} {
+				w, ok := r.arrange(high, compact, false)
+				if !ok {
+					t.Fatalf("seed=%d high=%v compact=%v: arrange failed", s, high, compact)
+				}
+				found3 := false
+				for i := 0; i < 4; i++ {
+					d := w[i]
+					if len(d.short) == 3 {
+						found3 = true
+					}
+					if len(d.short) != len(d.long) || len(d.short) == 0 {
+						t.Fatalf("seed=%d day %d: mismatched row lengths %d vs %d", s, i, len(d.short), len(d.long))
+					}
+					sMin, sMax := d.short[0], d.short[0]
+					lMin, lMax := d.long[0], d.long[0]
+					for _, x := range d.short[1:] {
+						sMin, sMax = min(sMin, x), max(sMax, x)
+					}
+					for _, x := range d.long[1:] {
+						lMin, lMax = min(lMin, x), max(lMax, x)
+					}
+					if sMin != lMin || sMax != lMax {
+						t.Fatalf("seed=%d high=%v compact=%v day %d (len=%d): extrema differ short=[%d,%d] long=[%d,%d]",
+							s, high, compact, i, len(d.short), sMin, sMax, lMin, lMax)
+					}
+					winTot := d.start + cfSum(d.long)
+					for other := 0; other < 5; other++ {
+						if other == i {
+							continue
+						}
+						lossTot := w[other].start + cfSum(w[other].short)
+						margin := float64(winTot-lossTot) / float64(lossTot)
+						if margin < 0.25 {
+							t.Fatalf("seed=%d high=%v compact=%v day %d vs %d: margin %.4f < 0.25", s, high, compact, i, other, margin)
+						}
+					}
+				}
+				if !found3 {
+					t.Fatalf("seed=%d high=%v compact=%v: expected one 3-session raised day", s, high, compact)
+				}
+			}
+		}
+	}
+}
+
+func TestReviewFixCooccupancyWrapRoomDistinct(t *testing.T) {
+	// 55 stories wraps past 40 (4 full cycles of 10 scenes). Room qualifiers
+	// include the wrap index, so wrap 1 ("Upper 1 ...") and wrap 5 ("Upper 5 ...")
+	// cannot collide on room names.
+	_, cases, err := buildCooccupancyChunk(seedHex(1120), "user-1", 55)
+	if err != nil {
+		t.Fatalf("buildCooccupancyChunk(55): %v", err)
+	}
+	if len(cases) != 55 {
+		t.Fatalf("expected 55 cases, got %d", len(cases))
+	}
+	seenPlaces := map[string]int{}
+	for idx, c := range cases {
+		place := c.answerItems[0]
+		if prev, dup := seenPlaces[place]; dup {
+			t.Fatalf("cooccupancy stories %d and %d collided on final room %q", prev, idx, place)
+		}
+		seenPlaces[place] = idx
+	}
+}
+
+func TestReviewFixContainerRefillAndSiteExhaustion(t *testing.T) {
+	// 1) Refill boundary: deal 5 holders 40 times across multiple 32-name
+	// refill boundaries and verify every single tale's 5 holders are distinct.
+	r := stream(seedHex(1129), "container-refill-test")
+	stock := map[string][]string{}
+	for dealIdx := 0; dealIdx < 40; dealIdx++ {
+		got, err := dealContainerNames(r, stock, "crates:holders", containerHolderNames, 5)
+		if err != nil {
+			t.Fatalf("deal %d failed: %v", dealIdx, err)
+		}
+		seen := map[string]bool{}
+		for _, name := range got {
+			if seen[name] {
+				t.Fatalf("deal %d returned duplicate holder %q in %v", dealIdx, name, got)
+			}
+			seen[name] = true
+		}
+	}
+
+	// Also verify buildContainerChunk succeeds across refill boundaries.
+	pairs, cases, err := buildContainerChunk(seedHex(1130), "user-1", 48)
+	if err != nil {
+		t.Fatalf("buildContainerChunk(48): %v", err)
+	}
+	if len(cases) != 48 || len(pairs) == 0 {
+		t.Fatalf("unexpected container chunk size: cases=%d pairs=%d", len(cases), len(pairs))
+	}
+
+	// 2) Site-name exhaustion: 180 tales on one user visits each site-based
+	// setting 30 times (~180+ shifts > 128 site combinations), so nextSite must
+	// return a clean error rather than hanging.
+	_, _, err = buildContainerChunk(seedHex(1131), "user-1", 180)
+	if err == nil {
+		t.Fatal("expected site-name exhaustion error for buildContainerChunk(n=180), got nil")
+	}
+}
+
+func TestReviewFixQuestionLeadSpacingAllFamilies(t *testing.T) {
+	glued := regexp.MustCompile(`[,:][A-Za-z]`)
+	pack, err := Generate(requestAt(1140, 40, challenge.GradingBenchVersionV20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range pack.Cases {
+		if glued.MatchString(c.Question) {
+			t.Fatalf("unified case %s (%s) missing space after punctuation: %q", c.ID, c.QuestionType, c.Question)
+		}
+	}
+	for fi, fam := range AllFamilies() {
+		fp, err := GenerateFamily(requestAt(1150+fi, 16, challenge.GradingBenchVersionV20), fam)
+		if err != nil {
+			t.Fatalf("GenerateFamily(%s): %v", fam, err)
+		}
+		for _, c := range fp.Cases {
+			if glued.MatchString(c.Question) {
+				t.Fatalf("family %s case %s missing space after punctuation: %q", fam, c.ID, c.Question)
+			}
+		}
+	}
+}
+
+func TestReviewFixRosterBlockLabelsDistinct(t *testing.T) {
+	// 42 stories wraps past 32 (4 blocks of 8 scenes). Block-indexed tags ensure
+	// stories 32 apart have distinct list and job labels.
+	_, cases, err := buildRosterChunk(seedHex(1160), "user-1", 42)
+	if err != nil {
+		t.Fatalf("buildRosterChunk(42): %v", err)
+	}
+	if len(cases) != 42 {
+		t.Fatalf("expected 42 cases, got %d", len(cases))
+	}
+	seenQ := map[string]int{}
+	for idx, c := range cases {
+		norm := grade.Normalize(c.question)
+		if prev, dup := seenQ[norm]; dup {
+			t.Fatalf("roster stories %d and %d produced duplicate question %q", prev, idx, c.question)
+		}
+		seenQ[norm] = idx
+	}
+}
+
+func TestReviewFixZeroAndNegativeWeightsRejected(t *testing.T) {
+	req := requestAt(1170, 16, challenge.GradingBenchVersionV20)
+	for name, weights := range map[string][]int{
+		"all-zero":     {0, 0, 0},
+		"all-negative": {-1, -2, -3},
+		"zero-and-neg": {0, -4, 0},
+	} {
+		cfg := Config{
+			Families: []Family{FamilyErrata, FamilyContainer, FamilyRoster},
+			Weights:  weights,
+		}
+		if _, err := GenerateWithConfig(req, cfg); err == nil {
+			t.Fatalf("%s weights %v: expected error, got nil", name, weights)
+		}
+	}
+}

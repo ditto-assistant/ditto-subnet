@@ -461,7 +461,8 @@ func buildRosterChunk(seed, userID string, n int) ([]rawPair, []rawCase, error) 
 		// If wrapping past len(rosterScenes), qualify list/job names so every
 		// story has unique roster & role labels within a user.
 		if i >= len(rosterScenes) {
-			tag := rosterSeasonTags[(i/len(rosterScenes)-1)%len(rosterSeasonTags)]
+			block := i / len(rosterScenes)
+			tag := fmt.Sprintf("%s %d", rosterSeasonTags[(block-1)%len(rosterSeasonTags)], block)
 			sc.listA = tag + " " + sc.listA
 			sc.listB = tag + " " + sc.listB
 			sc.jobA = tag + " " + sc.jobA
@@ -538,11 +539,11 @@ func buildRosterChunk(seed, userID string, n int) ([]rawPair, []rawCase, error) 
 
 		var qText string
 		if st.query.Job != "" {
-			qText = capFirst(spinPick(r, rosterAskLeads, nil) + spinPick(r, rosterAskJobForms, map[string]string{
+			qText = capFirst(spinPick(r, rosterAskLeads, nil) + " " + spinPick(r, rosterAskJobForms, map[string]string{
 				"j": st.query.Job,
 			}))
 		} else {
-			qText = capFirst(spinPick(r, rosterAskLeads, nil) + spinPick(r, rosterAskPlaceForms, map[string]string{
+			qText = capFirst(spinPick(r, rosterAskLeads, nil) + " " + spinPick(r, rosterAskPlaceForms, map[string]string{
 				"l":   st.query.List,
 				"ord": rosterOrdinal(st.query.Place),
 			}))

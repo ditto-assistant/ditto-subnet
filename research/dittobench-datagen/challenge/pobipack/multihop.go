@@ -174,7 +174,7 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 				sex = 'F'
 			}
 			cand := first + " " + pick(r, mhExtraSurnames)
-			if usedPeople[cand] || mhOverlapsAny(cand, chainNames) {
+			if usedPeople[cand] || mhOverlapsAny(cand, chainNames) || mhOverlapsAny(cand, allUsedNames) {
 				continue
 			}
 			usedPeople[cand] = true
@@ -449,7 +449,7 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 			chainBuf.WriteString("'s ")
 			chainBuf.WriteString(rel.Label)
 		}
-		qText := capFirst(spinPick(r, mhAskLeads, nil) + spinPick(r, st.spec.askForms, map[string]string{
+		qText := capFirst(spinPick(r, mhAskLeads, nil) + " " + spinPick(r, st.spec.askForms, map[string]string{
 			"chain": chainBuf.String(),
 		}))
 
@@ -498,7 +498,7 @@ var mhRelations = []MultiHopRelation{
 	}},
 	{Label: "husband", TargetSex: 'M', IsSpouse: true, LinkPhrase: []string{
 		"{a}'s husband is {b}.",
-		"{a} is married to {b} (her husband).",
+		"{a} is married to {b}, who is {a}'s husband.",
 		"For the contact list, {a}'s husband is {b}.",
 	}},
 	{Label: "wife", TargetSex: 'F', IsSpouse: true, LinkPhrase: []string{
@@ -734,15 +734,32 @@ var mhFemalePeople = []mhPerson{
 var mhExtraMaleFirst = []string{
 	"Alden", "Byron", "Cyrus", "Dante", "Eldon", "Floyd", "Garth", "Hiram",
 	"Idris", "Jethro", "Kelton", "Lionel", "Myron", "Nigel", "Orson", "Percy",
+	"Alaric", "Barton", "Casper", "Declan", "Emrys", "Fintan", "Gareth", "Hadrian",
+	"Ignatius", "Jocelyn", "Kieran", "Leander", "Magnus", "Neville", "Osric", "Phineas",
+	"Rafferty", "Stellan", "Thaddeus", "Ulric", "Viggo", "Willem", "Xander", "Yorick",
+	"Zane", "Anselm", "Bertram", "Cormac", "Duncan", "Eamon", "Fergus", "Godfrey",
 }
 var mhExtraFemaleFirst = []string{
 	"Agatha", "Beryl", "Celeste", "Doreen", "Estelle", "Flora", "Greta", "Helga",
 	"Irma", "Jolene", "Kirsten", "Leona", "Maxine", "Noreen", "Odette", "Pauline",
+	"Ariadne", "Bianca", "Clarissa", "Deirdre", "Eloise", "Freya", "Gwendolyn", "Helena",
+	"Isolde", "Juliet", "Kendra", "Linnea", "Margot", "Nadia", "Octavia", "Philippa",
+	"Rowena", "Sylvia", "Tamsin", "Valerie", "Wanda", "Xenia", "Yolanda", "Zora",
+	"Astrid", "Brianna", "Colette", "Dahlia", "Enid", "Fionna", "Giselle", "Hester",
 }
 var mhExtraSurnames = []string{
 	"Ackerman", "Bickford", "Craven", "Drummond", "Eckhart", "Finley", "Gifford", "Huxley",
 	"Islington", "Jardine", "Kavanagh", "Lathrop", "Montague", "Newcomb", "Ostrander", "Pemberton",
 	"Quimby", "Rutherford", "Strickland", "Taggart", "Upton", "Vickers", "Whittaker", "Yates",
+	"Alderton", "Bellingham", "Chambers", "Davenport", "Ellsworth", "Fairfax", "Gallagher", "Hawkins",
+	"Ingram", "Jennings", "Kensington", "Langley", "MacLeod", "Northrup", "Oakhurst", "Pendleton",
+	"Quigley", "Redmond", "Sinclair", "Thornton", "Underwood", "Vance", "Westbrook", "Ziegler",
+	"Armitage", "Blackwood", "Caldwell", "Delaney", "Everett", "Fitzgerald", "Galloway", "Hartwell",
+	"Ironside", "Jarvis", "Kilpatrick", "Livingston", "Mercer", "Nolan", "Osgood", "Prescott",
+	"Radcliffe", "Sanderson", "Treadwell", "Umberland", "Vaughan", "Whitmore", "Yarborough", "Balfour",
+	"Carlisle", "Donovan", "Eastwood", "Fletcher", "Grantham", "Harrington", "Iverson", "Jansen",
+	"Kowalski", "Lindholm", "Marchetti", "Nystrom", "Olsen", "Pellegrini", "Rasmussen", "Sorensen",
+	"Toussaint", "Vermeer", "Westergaard", "Abernathy", "Bergstrom", "Castellano", "Fontaine", "Haldane",
 }
 var mhValueQualifiers = []string{
 	"Old", "Little", "Upper", "Lower", "West", "East", "North", "South",

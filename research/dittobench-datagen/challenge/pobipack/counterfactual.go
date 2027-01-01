@@ -164,25 +164,33 @@ func (r cfDraw) fill(a, n, loss, win int) cfDay {
 }
 
 func (r cfDraw) raise(a, loss, t int) cfDay {
-	low := (3*a + 9) / 10
-	for try := 0; try < 60; try++ {
-		amount := loss - a
-		if amount < 3*low+3 {
-			break
-		}
-		x := between(r.Rand, low, amount-2*low)
-		y := between(r.Rand, low, amount-x-low)
-		z := amount - x - y
-		if x == y || x == z || y == z || r.front[x] || r.front[y] || r.front[z] {
+	low, high := max(10, (3*a+9)/10), min(150, 7*a/2)
+	delta := t - loss
+	amount := loss - a
+	// Keep min (l) and max (h) invariant across short = [l, mShort, h] and
+	// long = [l, mLong, h] where mLong = mShort + delta and l < mShort < mLong < h.
+	// Algebra: l + mShort + h = amount, mShort + delta < h  =>  2*mShort < amount - delta - l.
+	maxL := (amount - delta - 3) / 3
+	if maxL < low {
+		return cfDay{}
+	}
+	for try := 0; try < 120; try++ {
+		l := between(r.Rand, low, maxL)
+		if r.front[l] {
 			continue
 		}
-		v := []int{x, y, z}
-		sort.Ints(v)
-		bump := v[2] + t - loss
-		if bump > min(150, 7*a/2) || r.front[bump] {
+		loM := max(l+1, amount-high-l)
+		hiM := (amount - delta - l - 1) / 2
+		if hiM < loM {
 			continue
 		}
-		return cfDay{start: a, short: []int{v[0], v[2], v[1]}, long: []int{v[0], bump, v[1]}}
+		mShort := between(r.Rand, loM, hiM)
+		mLong := mShort + delta
+		h := amount - l - mShort
+		if h <= mLong || h > high || r.front[mShort] || r.front[mLong] || r.front[h] {
+			continue
+		}
+		return cfDay{start: a, short: []int{l, mShort, h}, long: []int{l, mLong, h}}
 	}
 	return cfDay{}
 }
@@ -206,10 +214,9 @@ func (r cfDraw) arrange(high, compact, extra bool) (cfWeek, bool) {
 		if s == 0 {
 			continue
 		}
-		a := t - b + s + 1
+		a := r.opening(cfNearest(t, 205), cfNearest(t, 245))
 		loss := b - 1
 		if !compact {
-			a = r.opening(a, max(a, t*384/1000))
 			loss = b - between(r.Rand, 1, max(1, t/48))
 		}
 		if a == 0 || a >= 120 || !r.front[a] {
@@ -556,34 +563,36 @@ func buildCounterfactualChunk(seed, userID string, n, pairBudget int) ([]rawPair
 	return rawPairs, cases, nil
 }
 
-// CounterfactualTotals computes the per-day short/long totals of a single
-// arranged pursuit schedule for invariant testing.
+// CounterfactualCheckMargin computes the minimum winner margin and verifies
+// session-count and min/max extrema invariance across ALL paired counterfactual
+// days (including 3-session raised days) for both low and high duration bands.
 func CounterfactualCheckMargin(seed string) (minMargin float64, envelopeMatch bool) {
 	r := cfDraw{Rand: stream(seed, "cf-margin-check")}
 	r.divide()
-	w, ok := r.arrange(true, false, false)
-	if !ok {
-		return 0, false
-	}
 	envelopeMatch = true
 	minMargin = 10.0
-	for win := 0; win < 4; win++ {
-		winTot := w[win].start + cfSum(w[win].long)
-		for other := 0; other < 5; other++ {
-			if other == win {
+	for _, high := range []bool{false, true} {
+		w, ok := r.arrange(high, false, false)
+		if !ok {
+			return 0, false
+		}
+		for win := 0; win < 4; win++ {
+			winTot := w[win].start + cfSum(w[win].long)
+			for other := 0; other < 5; other++ {
+				if other == win {
+					continue
+				}
+				lossTot := w[other].start + cfSum(w[other].short)
+				margin := float64(winTot-lossTot) / float64(lossTot)
+				if margin < minMargin {
+					minMargin = margin
+				}
+			}
+			// Verify session count and min/max extrema invariance on EVERY paired day (including 3-session raised rows).
+			if len(w[win].short) != len(w[win].long) || len(w[win].short) == 0 {
+				envelopeMatch = false
 				continue
 			}
-			lossTot := w[other].start + cfSum(w[other].short)
-			margin := float64(winTot-lossTot) / float64(lossTot)
-			if margin < minMargin {
-				minMargin = margin
-			}
-		}
-		// Verify session count and extrema invariance on fill days (len >= 4).
-		if len(w[win].short) != len(w[win].long) {
-			envelopeMatch = false
-		}
-		if len(w[win].short) >= 4 {
 			sMin, sMax := w[win].short[0], w[win].short[0]
 			lMin, lMax := w[win].long[0], w[win].long[0]
 			for _, x := range w[win].short[1:] {

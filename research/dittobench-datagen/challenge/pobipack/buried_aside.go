@@ -388,7 +388,7 @@ func buildBuriedAsideChunk(seed, userID string, n int) ([]rawPair, []rawCase, er
 				}
 			}
 			// Syntactic key shift in question ("{site}'s {sub}" / "the {site} {sub}").
-			qText := capFirst(spinPick(r, baAskLeads, nil) + spinPick(r, rec.dom.askForms, map[string]string{
+			qText := capFirst(spinPick(r, baAskLeads, nil) + " " + spinPick(r, rec.dom.askForms, map[string]string{
 				"site": rec.siteName,
 				"sub":  rec.subName,
 			}))

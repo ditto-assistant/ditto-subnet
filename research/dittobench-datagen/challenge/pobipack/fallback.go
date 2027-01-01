@@ -496,7 +496,7 @@ func buildFallbackChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 		case FallbackWheels:
 			qForms = fbAskWheels
 		}
-		qText := capFirst(spinPick(r, fbAskLeads, nil) + spinPick(r, qForms, map[string]string{"occ": st.topic.occasion}))
+		qText := capFirst(spinPick(r, fbAskLeads, nil) + " " + spinPick(r, qForms, map[string]string{"occ": st.topic.occasion}))
 		swapTag := "noswap"
 		if st.world.Swapped {
 			swapTag = "swapped"

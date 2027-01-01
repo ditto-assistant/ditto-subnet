@@ -170,6 +170,13 @@ func GenerateWithConfig(req challenge.GenerateRequest, cfg Config) (challenge.Pa
 	}
 
 	famCounts := PlanCounts(weights, req.Cases)
+	planned := 0
+	for _, c := range famCounts {
+		planned += c
+	}
+	if planned != req.Cases {
+		return challenge.Pack{}, errors.New("pobipack: weights must contain at least one positive value")
+	}
 
 	// Assign each active family to one of the 4 disjoint user slots (matching
 	// challenge.MaxUsers = 4). In multi-family mode, complementary domain-

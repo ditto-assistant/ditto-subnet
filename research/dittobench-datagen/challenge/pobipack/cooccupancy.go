@@ -485,9 +485,11 @@ func buildCooccupancyChunk(seed, userID string, n int) ([]rawPair, []rawCase, er
 		}
 		guests := drawGuests(5)
 		rooms := sample(r, sc.rooms, plan.numRooms)
-		// If wrapping past len(cooccScenes), qualify room names so rooms don't collide across stories.
+		// If wrapping past len(cooccScenes), qualify room names with both the
+		// wing tag and wrap index so repeated scenes never collide across wraps.
 		if i >= len(cooccScenes) {
-			wing := cooccWingTags[(i/len(cooccScenes)-1)%len(cooccWingTags)]
+			wrap := i / len(cooccScenes)
+			wing := fmt.Sprintf("%s %d", cooccWingTags[(wrap-1)%len(cooccWingTags)], wrap)
 			for ri := range rooms {
 				rooms[ri] = wing + " " + rooms[ri]
 			}
@@ -620,7 +622,7 @@ func buildCooccupancyChunk(seed, userID string, n int) ([]rawPair, []rawCase, er
 			}
 		}
 
-		qText := capFirst(spinPick(r, cooccAskLeads, nil) + spinPick(r, cooccAskForms, map[string]string{
+		qText := capFirst(spinPick(r, cooccAskLeads, nil) + " " + spinPick(r, cooccAskForms, map[string]string{
 			"g": st.guests[st.plan.subject],
 			"v": st.scene.venue,
 		}))
