@@ -1,0 +1,20 @@
+---
+# Shared SSH & region preflight for all Hippius FR worker playbooks.
+# Enforces a complete, valid private IPv4 address (RFC1918 or RFC6598 CGNAT)
+# with strict host-key pinning and no GCP IAP ProxyCommand leakage.
+- name: Require FR region, complete private overlay IPv4, and strict SSH host-key pinning
+  ansible.builtin.assert:
+    that:
+      - hippius_region | default('') == 'FR'
+      - >-
+        (ansible_host | default('')) is match(
+          '^(10\.((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){2}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|172\.(1[6-9]|2[0-9]|3[01])\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|192\.168\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))$'
+        )
+      - "'StrictHostKeyChecking=yes' in (ansible_ssh_common_args | default(''))"
+      - "'StrictHostKeyChecking=no' not in (ansible_ssh_common_args | default(''))"
+      - "'StrictHostKeyChecking=accept-new' not in (ansible_ssh_common_args | default(''))"
+      - "'start-iap-tunnel' not in (ansible_ssh_common_args | default(''))"
+    fail_msg: >-
+      Hippius FR workers must be reached over a complete private Tailscale/NetBird
+      IPv4 address with StrictHostKeyChecking=yes and no GCP IAP ProxyCommand.
+    quiet: true

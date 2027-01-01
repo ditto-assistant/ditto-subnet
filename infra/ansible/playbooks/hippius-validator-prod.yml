@@ -1,0 +1,31 @@
+---
+# Prepare a parallel production SN118 validator on a Hippius FR X-Large NVMe VM.
+# Reuses `base` and `validator_stack` with the dedicated `hippius_validator_prod`
+# group so GCP IAP group_vars never leak in. Never performs an on-chain hotkey
+# swap or starts the validator stack automatically; activation stays supervised.
+#
+#   ansible-playbook -i infra/ansible/inventory/hippius-workers.yml \
+#     infra/ansible/playbooks/hippius-validator-prod.yml --check --diff
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: hippius_validator_prod
+
+- name: Prepare the parallel production SN118 validator on Hippius FR
+  hosts: hippius_validator_prod
+  become: true
+  gather_facts: true
+  pre_tasks:
+    - name: Verify Hippius FR private overlay SSH and strict host-key pinning
+      ansible.builtin.import_tasks: ../tasks/assert-hippius-private-ssh.yml
+
+    - name: Require NVMe X-Large or larger tier for production validator
+      ansible.builtin.assert:
+        that:
+          - hippius_flavor | default('') in ['xlarge', '2xlarge']
+          - hippius_os_disk_tier | default('') == 'nvme'
+        fail_msg: >-
+          Hippius FR production validator requires xlarge/2xlarge flavor with nvme OS disk.
+        quiet: true
+  roles:
+    - base
+    - validator_stack
