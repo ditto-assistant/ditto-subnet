@@ -80,15 +80,38 @@ async def list_gamma_route_decisions(
 
 
 async def gamma_route_usage_since(
-    session: AsyncSession, since: datetime
+    session: AsyncSession,
+    since: datetime,
+    *,
+    target_netuid: int | None = None,
 ) -> list[tuple[datetime, float]]:
-    """``(created_at, everyframe_used_usd)`` since ``since``, oldest first."""
+    """``(created_at, used_usd)`` since ``since``, oldest first.
+
+    When ``target_netuid`` is set, only rows whose ``evidence.target_netuid``
+    matches are returned (legacy rows without ``target_netuid`` in evidence
+    default to SN117 so historical EveryFrame usage stays continuous).
+    """
     rows = await session.execute(
-        select(GammaRouteDecision.created_at, GammaRouteDecision.everyframe_used_usd)
+        select(
+            GammaRouteDecision.created_at,
+            GammaRouteDecision.everyframe_used_usd,
+            GammaRouteDecision.evidence,
+        )
         .where(
             GammaRouteDecision.created_at >= since,
             GammaRouteDecision.everyframe_used_usd.is_not(None),
         )
         .order_by(GammaRouteDecision.created_at)
     )
-    return [(at, float(used)) for at, used in rows.all()]
+    out: list[tuple[datetime, float]] = []
+    for at, used, evidence in rows.all():
+        if target_netuid is not None:
+            row_target = (
+                evidence.get("target_netuid", 117)
+                if isinstance(evidence, dict)
+                else 117
+            )
+            if row_target != target_netuid:
+                continue
+        out.append((at, float(used)))
+    return out
