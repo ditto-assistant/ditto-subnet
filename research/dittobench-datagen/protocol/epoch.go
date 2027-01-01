@@ -188,12 +188,13 @@ const (
 	// module (MAJOR.MINOR.PATCH, matching ^\d+\.\d+\.\d+$). Major tracks the
 	// newest immutable integer bench_version contract (20); Minor tracks
 	// additive Generator PoBI T2 releases (e.g. 20.1.0 for the Terry v8
-	// waymark temporal-pack port) with zero leaderboard reset; Patch tracks T1
-	// verifier, realism, or bug fixes within the same contract.
+	// waymark temporal-pack port, 20.2.0 for the 8-family challenge/pobipack
+	// integration) with zero leaderboard reset; Patch tracks T1 verifier,
+	// realism, or bug fixes within the same contract.
 	//
 	// Immutable bench contracts v2..v20 and CurrentBenchVersion are unaffected
 	// by MINOR or PATCH bumps.
-	GeneratorSemVer = "20.1.0"
+	GeneratorSemVer = "20.2.0"
 )
 
 var (
