@@ -1715,7 +1715,11 @@ async def advance_rounds(
     try:
         async with session.begin_nested():
             for note in await advance_seasons(
-                session, resolved=resolved, position=position, now=now
+                session,
+                resolved=resolved,
+                position=position,
+                now=now,
+                disable_dueling_seasons=popi_settings.disable_dueling_seasons,
             ):
                 out.note(f"dueling {note}")
     except Exception as exc:  # noqa: BLE001 - rounds must still advance
