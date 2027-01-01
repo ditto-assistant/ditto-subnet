@@ -76,6 +76,19 @@ and `.claude/skills/<name>`.
 - Test-only changes must use the `chore(tests):` scope, for example
   `chore(tests): pin legacy confirmation regression`.
 
+## Merge queue
+
+- This repository uses Ditto Merge Queue (`.ditto/merge-queue.toml`) so PRs
+  merge one at a time cleanly instead of racing manual merges (especially
+  around Platform DB migrations and `Release` runs).
+- Enqueue a ready PR by commenting `@ditto merge` on the PR or running
+  `heyditto merge add <pr>` (or `update_merge_queue` with `action: add`).
+- Leave the queue with `@ditto merge stop` or `heyditto merge leave <pr>`, and
+  inspect the line with `heyditto merge status [<pr>]`.
+- Use `urgent` to skip the rollout batch window or `fixes-base` to repair a
+  held `main` branch. Do not race manual `gh pr merge` calls against the queue
+  unless an operator explicitly directs it.
+
 ## Forward-compatible JSON models
 
 - Pydantic wire models must ignore unknown JSON fields so rolling upgrades can

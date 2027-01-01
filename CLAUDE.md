@@ -87,11 +87,13 @@ visibility.
 
 Conventional commits drive semantic releases for affected components. Platform
 API changes affect Backroom; dashboard-only changes do not. Application deploys
-may follow releases automatically. The preview workflow (`ditto.preview`) does
-not publish releases or `compat-2`; ordinary merged package changes still use
-the release graph. Infrastructure always uses protected
-Terraform plan/apply. Verify source, CI, merge, release, deployment, migration,
-and live behavior as separate facts.
+may follow releases automatically. Enqueue ready PRs through Ditto Merge Queue
+(`.ditto/merge-queue.toml`) with `@ditto merge` or `heyditto merge add <pr>`
+instead of racing manual merges against Platform migrations or `Release` runs.
+The preview workflow (`ditto.preview`) does not publish releases or `compat-2`;
+ordinary merged package changes still use the release graph. Infrastructure
+always uses protected Terraform plan/apply. Verify source, CI, merge, release,
+deployment, migration, and live behavior as separate facts.
 
 Never read or print provider secrets. Use Secret Manager or encrypted provider
 bindings through consumers that do not return secret values.
