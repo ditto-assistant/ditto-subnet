@@ -5652,3 +5652,423 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
         assert entries[0].validator_hotkey == "5ValA"
         assert entries[0].payload["basis"] == DUELING_ROTATION_RETEST_BASIS
         assert entries[0].payload["catch_up_source"] == CATCH_UP_SOURCE_STALE_QUORUM
+
+    async def test_popi_disable_dueling_seasons_freezes_season_and_suppresses_queueing(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``popi_settings.disable_dueling_seasons=True`` must:
+
+        1. Freeze automatic rotation of an already-open season past
+           ``closes_at_round`` so fresh v16+ agents still get dueling slices.
+        2. Void unsolicited committed successors and stop committing new ones.
+        3. Still reveal already-closed seasons past their privacy window.
+        4. Suppress ``queue_rotation_retests``, ``queue_catchup_retests``,
+           ``queue_stale_quorum_retests``, and ``queue_cleared_hold_retest``.
+        5. Still honor an explicit operator-requested rotation
+           (``rotation_requested_at is not None``) without queueing rotation
+           or catch-up retests, then freeze the replacement season.
+        """
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+        from ditto.api_server.dueling_seasons import (
+            CatchupCandidates,
+            open_season,
+            queue_catchup_retests,
+            queue_cleared_hold_retest,
+            queue_rotation_retests,
+            queue_stale_quorum_retests,
+        )
+        from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+
+        _install(app, session_maker)
+        await _open_lane(
+            client,
+            dueling_enabled=True,
+            rounds_per_season=1,
+            privacy_window_rounds=2,
+            epochs_per_round=_EPOCHS,
+        )
+        _active(monkeypatch, 16)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-popi-freeze",
+            public_default=True,
+        )
+        miner = await _generator(
+            session_maker, hotkey=_MINER_KEY, owner="owner-freeze", salt="miner-freeze"
+        )
+        await _scored_round(session_maker, [(miner, 0.80, 0.10)])
+
+        now = datetime.now(UTC)
+        # Seed: an already-closed season ready to reveal, an open season due at
+        # round 12, and a committed successor for round 12.
+        closed_id = uuid4()
+        open_id = await _open_season(session_maker, default, season_index=11)
+        committed_id = uuid4()
+        async with session_maker() as session, session.begin():
+            opened = await session.get(DuelingSeason, open_id)
+            assert opened is not None
+            opened.rounds_per_season = 1
+            opened.closes_at_round = 12
+            session.add(
+                DuelingSeason(
+                    id=closed_id,
+                    bench_version=16,
+                    season_index=10,
+                    shadow=False,
+                    status="closed",
+                    commitment="1" * 64,
+                    secret=b"\x01" * 32,
+                    anchor_block=100,
+                    anchor_block_hash=_BLOCK,
+                    season_seed="2" * 64,
+                    columns=opened.columns,
+                    detail=opened.detail,
+                    committed_at=now - timedelta(hours=12),
+                    opened_at=now - timedelta(hours=12),
+                    closed_at=now - timedelta(hours=6),
+                    close_epoch_index=40,
+                    reveal_at_epoch=42,
+                    rounds_per_season=1,
+                    closes_at_round=11,
+                    settings_revision=1,
+                    commitment_publication="disabled",
+                )
+            )
+            session.add(
+                DuelingSeason(
+                    id=committed_id,
+                    bench_version=16,
+                    season_index=12,
+                    shadow=False,
+                    status="committed",
+                    commitment="3" * 64,
+                    secret=b"\x03" * 32,
+                    committed_at=now - timedelta(hours=1),
+                    rounds_per_season=1,
+                    settings_revision=1,
+                    commitment_publication="pending",
+                    detail={"committed_epoch_index": 11 * _EPOCHS},
+                )
+            )
+            # Enable PoPI hybrid + disable_dueling_seasons=True.
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(
+                        mode="hybrid", disable_dueling_seasons=True
+                    ),
+                    reason="Freeze automatic dueling season rotations",
+                    actor="ops@test",
+                    confirmation=popi_settings_confirmation("hybrid"),
+                ),
+                now=now,
+            )
+
+        # Advance to round 12 (epoch 48) and round 13 (epoch 52), both past
+        # closes_at_round=12.
+        await _tick(session_maker, 12 * _EPOCHS)
+        await _tick(session_maker, 13 * _EPOCHS)
+
+        async with session_maker() as session:
+            live = await open_season(session, 16)
+            assert live is not None
+            assert live.id == open_id
+            assert live.status == "open"
+            revealed = await session.get(DuelingSeason, closed_id)
+            assert revealed is not None
+            assert revealed.status == "revealed"
+            voided = await session.get(DuelingSeason, committed_id)
+            assert voided is not None
+            assert voided.status == "void"
+            assert voided.void_reason == "dueling seasons disabled by PoPI"
+            # No new unsolicited committed season was created for round 13 or 14.
+            committed_count = await session.scalar(
+                select(func.count())
+                .select_from(DuelingSeason)
+                .where(DuelingSeason.status == "committed")
+            )
+            assert committed_count == 0
+
+        # Fresh v16 scoring slice resolution still works against the frozen season.
+        with pytest.raises(DuelingSliceUnavailable) as exc_info:
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=999_001,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+            )
+        assert "dueling slice preparation pending" in str(exc_info.value)
+
+        # Seed a scored agent with scores in the older closed season; verify ALL
+        # four queueing helpers skip cleanly and write 0 queued retests.
+        agent_id = await _seed_agent(session_maker, 955)
+        async with session_maker() as session, session.begin():
+            agent = await session.get(Agent, agent_id)
+            assert agent is not None
+            agent.status = AgentStatus.SCORED
+            for idx, hk in enumerate(("5Val1", "5Val2", "5Val3")):
+                session.add(
+                    Score(
+                        agent_id=agent_id,
+                        validator_hotkey=hk,
+                        bench_version=16,
+                        run_id=f"freeze-run-{idx}",
+                        composite=0.78,
+                        memory_mean=0.78,
+                        tool_mean=0.78,
+                        median_ms=100,
+                        n=100,
+                        seed=7000 + idx,
+                        signature="0x" + "00" * 64,
+                        dueling_season_id=closed_id,
+                        generated_at=now - timedelta(hours=8),
+                    )
+                )
+
+        async with session_maker() as session, session.begin():
+            season = await session.get(DuelingSeason, open_id)
+            assert season is not None
+            resolved = await load_settings(session)
+            rot_rec = await queue_rotation_retests(session, season, now=now)
+            catchup_rec = await queue_catchup_retests(
+                session,
+                season,
+                candidates=CatchupCandidates(
+                    closed_season_id=closed_id,
+                    board=(agent_id,),
+                    missing=(agent_id,),
+                ),
+                settings=resolved.settings,
+                now=now,
+            )
+            stale_rec = await queue_stale_quorum_retests(
+                session, agent_id=agent_id, bench_version=16, now=now
+            )
+            ath_rec = await queue_cleared_hold_retest(
+                session, agent_id=agent_id, review_id=uuid4(), now=now
+            )
+            queued_rows = list(
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED
+                    )
+                )
+            )
+        assert rot_rec["queued"] == 0
+        assert rot_rec["skipped"] == "dueling seasons disabled by PoPI"
+        assert catchup_rec["skipped"] == "dueling seasons disabled by PoPI"
+        assert stale_rec["queued"] == 0
+        assert stale_rec["skipped"] == "dueling seasons disabled by PoPI"
+        assert ath_rec["queued"] == 0
+        assert ath_rec["skipped"] == "dueling seasons disabled by PoPI"
+        assert queued_rows == []
+
+        # Explicit operator rotation still closes the frozen season, commits and
+        # opens its replacement (with 0 retests queued), then freezes the new one.
+        async with session_maker() as session, session.begin():
+            season = await session.get(DuelingSeason, open_id)
+            assert season is not None
+            season.rotation_requested_at = now
+            season.rotation_immediate = False
+            season.rotation_actor = "ops@test"
+            season.rotation_reason = "explicit operator rotation test"
+
+        # Round 13 tick closes season 11 (since closes_at_round=12 <= 13 and
+        # rotation_requested_at is set) and commits replacement season 14.
+        await _tick(session_maker, 13 * _EPOCHS)
+        async with session_maker() as session:
+            old_after_13 = await session.get(DuelingSeason, open_id)
+            assert old_after_13 is not None and old_after_13.status == "closed"
+            season14 = await session.scalar(
+                select(DuelingSeason).where(
+                    DuelingSeason.bench_version == 16,
+                    DuelingSeason.season_index == 14,
+                )
+            )
+            assert season14 is not None
+            assert season14.status == "committed"
+
+        # Mark season 14's batteries passed so it can open cleanly at round 14.
+        async with session_maker() as session, session.begin():
+            bats = list(
+                await session.scalars(
+                    select(DuelingSeasonBattery).where(
+                        DuelingSeasonBattery.season_id == season14.id
+                    )
+                )
+            )
+            for b in bats:
+                b.status = "passed"
+                b.grading_bench_version = 15
+                b.finished_at = now
+
+        # Round 14 tick reveals season 11 and opens season 14 without queueing
+        # any rotation/catchup retests, and does NOT commit season 15.
+        await _tick(session_maker, 14 * _EPOCHS)
+        async with session_maker() as session:
+            old = await session.get(DuelingSeason, open_id)
+            assert old is not None and old.status == "revealed"
+            live = await open_season(session, 16)
+            assert live is not None
+            assert live.season_index == 14
+            assert live.status == "open"
+            assert (live.detail or {}).get("rotation", {}).get("queued") == 0
+            assert (live.detail or {}).get("catchup", {}).get("skipped") == (
+                "dueling seasons disabled by PoPI"
+            )
+            committed_after = await session.scalar(
+                select(func.count())
+                .select_from(DuelingSeason)
+                .where(DuelingSeason.status == "committed")
+            )
+            assert committed_after == 0
+            queued_rows = list(
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED
+                    )
+                )
+            )
+            assert queued_rows == []
+
+        # Round 15 tick keeps the new replacement season 14 frozen too.
+        await _tick(session_maker, 15 * _EPOCHS)
+        async with session_maker() as session:
+            live = await open_season(session, 16)
+            assert live is not None and live.season_index == 14
+
+    async def test_prewarm_dueling_slices_skips_queued_rotations_when_disabled(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """When ``disable_dueling_seasons=True``, ``prewarm_dueling_slices``
+        must skip queued ``dueling_season_rotation`` retest slices while still
+        prewarming slices for waiting ``EVALUATING`` agents."""
+        from ditto.api_models.popi import (
+            PopiSettingsUpdate,
+            PopiSettingsValues,
+            popi_settings_confirmation,
+        )
+        from ditto.api_server import popi as popi_lane
+        from ditto.api_server.dueling_seasons import prewarm_dueling_slices
+        from ditto.api_server.onchain_seed import derive_validator_seed
+        from ditto.db.models import BenchmarkDataset
+        from ditto.db.queries.audit import (
+            EVENT_SCORE_RETEST_QUEUED,
+            append_audit_entry,
+        )
+        from ditto.tests.api_server.endpoints.test_validator import (
+            _ACCEPTING_CAPACITY,
+            _KEYPAIRS,
+            _V7_STACK,
+            _seed_validator_heartbeat,
+        )
+        from ditto.tests.api_server.endpoints.test_validator_dueling_fast_fail import (
+            _v16_capabilities,
+        )
+
+        now = datetime.now(UTC)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-prewarm-popi",
+            public_default=True,
+        )
+        season_id = await _open_season(session_maker, default, season_index=80)
+        rot_agent = await _seed_agent(session_maker, 960)
+        eval_agent = await _seed_agent(session_maker, 961)
+        val_hk = _KEYPAIRS[0].ss58_address
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=_KEYPAIRS[0],
+            protocol_version=35,
+            capabilities=_v16_capabilities(now=now),
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+
+        async with session_maker() as session, session.begin():
+            await popi_lane.apply_settings(
+                session,
+                PopiSettingsUpdate(
+                    expected_version=0,
+                    settings=PopiSettingsValues(
+                        mode="hybrid",
+                        disable_dueling_seasons=True,
+                        disable_continual_retests=True,
+                    ),
+                    reason="Skip rotation prewarm while keeping fresh agent prewarm",
+                    actor="ops@test",
+                    confirmation=popi_settings_confirmation("hybrid"),
+                ),
+                now=now,
+            )
+            rot_row = await session.get(Agent, rot_agent)
+            eval_row = await session.get(Agent, eval_agent)
+            assert rot_row is not None and eval_row is not None
+            rot_row.status = AgentStatus.SCORED
+            eval_row.status = AgentStatus.EVALUATING
+            for row in (rot_row, eval_row):
+                row.screened_image_sha256 = "1" * 64
+                row.screened_image_size_bytes = 1024
+                row.screened_image_id = "sha256:" + "1" * 64
+                row.screened_image_ref = "registry.example/ditto:v16"
+                row.screened_image_upload_id = uuid4()
+                row.screened_image_verified_at = now - timedelta(minutes=5)
+                row.dataset_seed_block_hash = _BLOCK
+                session.add(
+                    BenchmarkDataset(
+                        agent_id=row.agent_id,
+                        bench_version=16,
+                        seed=42,
+                        sha256="2" * 64,
+                        run_size="full",
+                        seed_block=100,
+                        seed_block_hash=_BLOCK,
+                    )
+                )
+            await append_audit_entry(
+                session,
+                agent_id=rot_agent,
+                validator_hotkey=val_hk,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": 16,
+                    "run_id": "rot-prewarm-run",
+                    "dueling_season_id": str(season_id),
+                },
+                recorded_at=now - timedelta(minutes=5),
+            )
+
+        async with session_maker() as session, session.begin():
+            inserted = await prewarm_dueling_slices(session, now=now)
+            rows = list(
+                await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            )
+        rot_seed = derive_validator_seed(_BLOCK, rot_agent, val_hk)
+        eval_seed = derive_validator_seed(_BLOCK, eval_agent, val_hk)
+        seeded = {row.run_seed for row in rows}
+        assert inserted == 1
+        assert eval_seed in seeded
+        assert rot_seed not in seeded

@@ -161,6 +161,7 @@ from ditto.db.queries.retry_state import (
     work_available_validator_hotkeys,
 )
 from ditto.db.queries.score_retests import (
+    DUELING_ROTATION_RETEST_BASIS,
     activate_next_score_retest,
     latest_retest_events_for_validator,
     retest_is_active,
@@ -2472,6 +2473,9 @@ async def queue_validator_score_retests(
             heartbeat=heartbeat,
         )
         if preferred_slot is not None:
+            from ditto.api_server import popi as popi_lane
+
+            popi_settings, _ = await popi_lane.load_settings(session)
             await activate_next_score_retest(
                 session,
                 validator_hotkey=validator_hotkey,
@@ -2481,6 +2485,11 @@ async def queue_validator_score_retests(
                     and heartbeat_supports_version(heartbeat, now=now, version=version)
                 ),
                 slot_id=preferred_slot,
+                excluded_bases=(
+                    (DUELING_ROTATION_RETEST_BASIS,)
+                    if popi_settings.disable_dueling_seasons
+                    else ()
+                ),
                 ttl=replacement_ttl,
             )
         latest_by_agent = await latest_retest_events_for_validator(
@@ -2819,6 +2828,9 @@ async def release_validator_score_retest_ticket(
             heartbeat=heartbeat,
         )
         if preferred_slot is not None:
+            from ditto.api_server import popi as popi_lane
+
+            popi_settings, _ = await popi_lane.load_settings(session)
             await activate_next_score_retest(
                 session,
                 validator_hotkey=validator_hotkey,
@@ -2828,6 +2840,11 @@ async def release_validator_score_retest_ticket(
                     and heartbeat_supports_version(heartbeat, now=now, version=version)
                 ),
                 slot_id=preferred_slot,
+                excluded_bases=(
+                    (DUELING_ROTATION_RETEST_BASIS,)
+                    if popi_settings.disable_dueling_seasons
+                    else ()
+                ),
                 ttl=replacement_ttl,
             )
         await session.flush()

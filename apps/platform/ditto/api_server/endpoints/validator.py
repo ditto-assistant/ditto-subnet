@@ -4148,6 +4148,15 @@ async def request_job(
                 and not target_inference_ready
             )
 
+        from ditto.api_server import popi as popi_lane
+
+        popi_settings, _ = await popi_lane.load_settings(session)
+        retest_excluded_bases: tuple[str, ...] = (
+            (DUELING_ROTATION_RETEST_BASIS,)
+            if popi_settings.disable_dueling_seasons
+            else ()
+        )
+
         ticket: ValidatorTicket | None = None
         prefetched_dueling_fields: dict[str, Any] | None = None
         if adopt_only_decline_reason is not None:
@@ -4164,6 +4173,7 @@ async def request_job(
                     active_slots=heartbeat_active_slots,
                     active_agent_ids=heartbeat_active_agents,
                     require_screened_image=(artifact_mode == "screened_only"),
+                    excluded_bases=retest_excluded_bases,
                     prefetched_latest=adopt_probe,
                 )
             if ticket is None:
@@ -4210,6 +4220,7 @@ async def request_job(
                 ticket is None
                 and target_benchmark_ready
                 and is_dueling_bench_version(rollout.desired_version)
+                and not popi_settings.disable_dueling_seasons
             ):
                 # A shadow dueling season rotation re-scores the frozen cohort
                 # on the new generator set before any other desired-era work.
@@ -4501,6 +4512,7 @@ async def request_job(
                     not gated
                     and ticket is None
                     and is_dueling_bench_version(canonical_version)
+                    and not popi_settings.disable_dueling_seasons
                 ):
                     # A dueling season rotation re-scores the champion, then
                     # the retest cohort by rank, ahead of ordinary quorum work.
@@ -4708,6 +4720,7 @@ async def request_job(
                         active_slots=heartbeat_active_slots,
                         active_agent_ids=heartbeat_active_agents,
                         require_screened_image=(artifact_mode == "screened_only"),
+                        excluded_bases=retest_excluded_bases,
                         prefetched_latest=adopt_probe,
                     )
                     if ticket is not None:
@@ -4756,6 +4769,7 @@ async def request_job(
                     ),
                     validator_running_benchmark=slot_running_benchmark,
                     slot_id=slot_id,
+                    excluded_bases=retest_excluded_bases,
                     ttl=ticket_ttl,
                     prefetched_latest=operator_probe,
                     eligible_non_reserved_slots=eligible_non_reserved_slots,

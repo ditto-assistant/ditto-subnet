@@ -1944,3 +1944,455 @@ async def test_request_job_invalidates_shared_retest_cache_after_lapsed_cleanup(
         )
         assert latest[lapsed_agent].event == EVENT_SCORE_RETEST_RELEASED
         assert latest[queued_agent].event == EVENT_SCORE_RETEST_REQUESTED
+
+
+async def test_disable_dueling_seasons_blocks_backfill_and_allows_operator(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``popi_settings.disable_dueling_seasons`` is True:
+
+    1. Queued ``dueling_season_rotation`` retests (``board``, ``off_board``,
+       ``stale_quorum``) are NEVER promoted by the idle-capacity backfill in
+       ``POST /validator/job`` (and take zero retest locks).
+    2. ``_pre_skip_promoted_pending_rotation_agents`` does NOT emit a spurious
+       503 or force ``only_ready_dueling_slices=True``.
+    3. Fresh ``EVALUATING`` agents still score on the frozen open season.
+    4. Legitimate operator retests still promote on idle capacity.
+    """
+    import ditto.api_server.endpoints.validator as validator_ep
+    import ditto.db.queries.score_retests as sr
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.api_server import popi as popi_lane
+    from ditto.db.models import ValidatorTicket
+    from ditto.db.queries.audit import (
+        EVENT_SCORE_RETEST_QUEUED,
+        EVENT_SCORE_RETEST_REQUESTED,
+        append_audit_entry,
+    )
+    from ditto.db.queries.score_retests import (
+        DUELING_ROTATION_RETEST_BASIS,
+        latest_retest_events_for_validator,
+    )
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain_with_block(app, block_number=100)
+    _install_storage(app)
+    _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    season_id = await _open_v16_season(session_maker, now=now)
+    await _seed_validator_heartbeat(
+        session_maker,
+        protocol_version=35,
+        capabilities=_v16_capabilities(now=now),
+        stack=_V7_STACK,
+        benchmark_capacity=_ACCEPTING_CAPACITY,
+    )
+
+    # Enable hybrid mode + disable_dueling_seasons=True.
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="hybrid", disable_dueling_seasons=True
+                ),
+                reason="Stop dueling season rotation re-scoring",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("hybrid"),
+            ),
+            now=now,
+        )
+
+    raw_slice = b'{"suite":"duel"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+    prior_season_id = uuid4()
+    rot_agents: list[UUID] = []
+
+    async with session_maker() as session, session.begin():
+        session.add(
+            DuelingSeason(
+                id=prior_season_id,
+                bench_version=_V16,
+                season_index=0,
+                shadow=False,
+                status="closed",
+                commitment="c" * 64,
+                secret=b"\x02" * 32,
+                anchor_block=50,
+                anchor_block_hash=_BLOCK_HASH,
+                season_seed="d" * 64,
+                columns=[{"column_id": "c0"}],
+                committed_at=now - timedelta(hours=4),
+                opened_at=now - timedelta(hours=4),
+                closed_at=now - timedelta(hours=1),
+                rounds_per_season=1,
+                closes_at_round=1,
+                settings_revision=1,
+                commitment_publication="disabled",
+            )
+        )
+        for idx, source in enumerate(("board", "off_board", "stale_quorum")):
+            aid = await _seed_evaluating_v16_agent(
+                session,
+                name=f"rot-{source}",
+                miner_hotkey=f"5RotLeak{idx}{'1' * 39}",
+                created_at=now - timedelta(hours=3, minutes=idx),
+            )
+            rot_agents.append(aid)
+            row = await session.get(Agent, aid)
+            assert row is not None
+            row.status = AgentStatus.SCORED
+            run_seed = derive_validator_seed(_BLOCK_HASH, aid, _VALIDATOR_HOTKEY)
+            session.add(
+                ValidatorTicket(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=_V16,
+                    status=TicketStatus.SCORED,
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=now - timedelta(hours=3),
+                    deadline=now - timedelta(hours=2),
+                    attempt_count=1,
+                    seed=run_seed,
+                    seed_block=100,
+                    seed_block_hash=_BLOCK_HASH,
+                    dueling_season_id=prior_season_id,
+                    slice_sha256=slice_sha,
+                )
+            )
+            session.add(
+                Score(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=_V16,
+                    run_id=f"run-rot-leak-{idx}",
+                    composite=0.75,
+                    memory_mean=0.75,
+                    tool_mean=0.75,
+                    median_ms=100,
+                    n=100,
+                    seed=run_seed,
+                    signature="0x" + "00" * 64,
+                    dueling_season_id=prior_season_id,
+                    generated_at=now - timedelta(hours=2),
+                )
+            )
+            # First rotation agent has a promoted-pending slice that used to
+            # make _pre_skip_promoted_pending_rotation_agents emit a 503; the
+            # others have ready slices that idle-backfill used to promote.
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=run_seed,
+                    status="pending" if idx == 0 else "ready",
+                    requested_by="lease_priority",
+                    slice_sha256=None if idx == 0 else slice_sha,
+                    slice_bytes=None if idx == 0 else raw_slice,
+                    attempts=0 if idx == 0 else 1,
+                    created_at=now - timedelta(minutes=5),
+                    ready_at=None if idx == 0 else now - timedelta(minutes=1),
+                )
+            )
+            await append_audit_entry(
+                session,
+                agent_id=aid,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "catch_up": True,
+                    "catch_up_source": source,
+                    "bench_version": _V16,
+                    "run_id": f"run-rot-leak-{idx}",
+                    "dueling_season_id": str(season_id),
+                    "previous_dueling_season_id": str(prior_season_id),
+                },
+                recorded_at=now - timedelta(minutes=10 - idx),
+            )
+
+    pre_skip_spy = AsyncMock(
+        wraps=validator_ep._pre_skip_promoted_pending_rotation_agents
+    )
+    lock_spy = AsyncMock(wraps=sr.try_lock_validator)
+    monkeypatch.setattr(
+        validator_ep, "_pre_skip_promoted_pending_rotation_agents", pre_skip_spy
+    )
+    monkeypatch.setattr(sr, "try_lock_validator", lock_spy)
+
+    # 1. Idle validator poll must return 204 (not 200 and not 503), zero locks,
+    # zero grants, and leave all queued rotation retests untouched.
+    idle_resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert idle_resp.status_code == 204, idle_resp.text
+    assert pre_skip_spy.await_count == 0
+    assert lock_spy.await_count == 0
+    async with session_maker() as session:
+        assert (
+            await session.scalar(select(func.count()).select_from(InferenceGrant)) == 0
+        )
+        latest = await latest_retest_events_for_validator(
+            session, validator_hotkey=_VALIDATOR_HOTKEY
+        )
+        for aid in rot_agents:
+            assert latest[aid].event == EVENT_SCORE_RETEST_QUEUED
+
+    # 2. A fresh EVALUATING agent still leases normally on the open season.
+    async with session_maker() as session, session.begin():
+        fresh_id = await _seed_evaluating_v16_agent(
+            session,
+            name="fresh-hybrid-agent",
+            miner_hotkey="5FreshHybrid111111111111111111111111111111111111",
+            created_at=now - timedelta(minutes=5),
+        )
+        fresh_seed = derive_validator_seed(_BLOCK_HASH, fresh_id, _VALIDATOR_HOTKEY)
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=fresh_seed,
+                status="ready",
+                requested_by="prewarm",
+                slice_sha256=slice_sha,
+                slice_bytes=raw_slice,
+                attempts=1,
+                created_at=now - timedelta(minutes=2),
+                ready_at=now - timedelta(minutes=1),
+            )
+        )
+    fresh_resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert fresh_resp.status_code == 200, fresh_resp.text
+    assert fresh_resp.json()["agent_id"] == str(fresh_id)
+    assert fresh_resp.json()["expected_slice_sha256"] == slice_sha
+    assert pre_skip_spy.await_count == 0
+
+    # Mark fresh ticket scored so the validator becomes idle again, then queue a
+    # legitimate operator retest and verify it promotes normally.
+    async with session_maker() as session, session.begin():
+        fresh_ticket = await session.get(
+            ValidatorTicket, (fresh_id, _V16, _VALIDATOR_HOTKEY)
+        )
+        assert fresh_ticket is not None
+        fresh_ticket.status = TicketStatus.SCORED
+        fresh_agent = await session.get(Agent, fresh_id)
+        assert fresh_agent is not None
+        fresh_agent.status = AgentStatus.SCORED
+
+        op_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="operator-retest-agent",
+            miner_hotkey="5OpRetest111111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=4),
+        )
+        op_row = await session.get(Agent, op_agent)
+        assert op_row is not None
+        op_row.status = AgentStatus.SCORED
+        op_seed = derive_validator_seed(_BLOCK_HASH, op_agent, _VALIDATOR_HOTKEY)
+        session.add(
+            ValidatorTicket(
+                agent_id=op_agent,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_V16,
+                status=TicketStatus.SCORED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=1,
+                issued_at=now - timedelta(hours=3),
+                deadline=now - timedelta(hours=2),
+                attempt_count=1,
+                seed=op_seed,
+                seed_block=100,
+                seed_block_hash=_BLOCK_HASH,
+                dueling_season_id=season_id,
+                slice_sha256=slice_sha,
+            )
+        )
+        session.add(
+            Score(
+                agent_id=op_agent,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_V16,
+                run_id="run-op-allow",
+                composite=0.70,
+                memory_mean=0.70,
+                tool_mean=0.70,
+                median_ms=100,
+                n=100,
+                seed=op_seed,
+                signature="0x" + "00" * 64,
+                dueling_season_id=season_id,
+                generated_at=now - timedelta(hours=2),
+            )
+        )
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=op_seed,
+                status="ready",
+                requested_by="lease_priority",
+                slice_sha256=slice_sha,
+                slice_bytes=raw_slice,
+                attempts=1,
+                created_at=now - timedelta(minutes=2),
+                ready_at=now - timedelta(minutes=1),
+            )
+        )
+        await append_audit_entry(
+            session,
+            agent_id=op_agent,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_QUEUED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": "statistical_outlier",
+                "bench_version": _V16,
+                "run_id": "run-op-allow",
+            },
+            recorded_at=now - timedelta(minutes=1),
+        )
+
+    op_resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert op_resp.status_code == 200, op_resp.text
+    assert op_resp.json()["agent_id"] == str(op_agent)
+    async with session_maker() as session:
+        latest = await latest_retest_events_for_validator(
+            session, validator_hotkey=_VALIDATOR_HOTKEY
+        )
+        assert latest[op_agent].event == EVENT_SCORE_RETEST_REQUESTED
+        for aid in rot_agents:
+            assert latest[aid].event == EVENT_SCORE_RETEST_QUEUED
+
+
+async def test_disable_dueling_seasons_blocks_stranded_rotation_adoption_in_request_job(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """``POST /validator/job`` must not adopt a stranded unstarted
+    ``dueling_season_rotation`` replacement ticket when
+    ``popi_settings.disable_dueling_seasons`` is True.
+    """
+    from ditto.api_models.popi import (
+        PopiSettingsUpdate,
+        PopiSettingsValues,
+        popi_settings_confirmation,
+    )
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.api_server import popi as popi_lane
+    from ditto.db.models import ValidatorTicket
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_REQUESTED, append_audit_entry
+    from ditto.db.queries.score_retests import DUELING_ROTATION_RETEST_BASIS
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain_with_block(app, block_number=100)
+    _install_storage(app)
+    _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    season_id = await _open_v16_season(session_maker, now=now)
+    await _seed_validator_heartbeat(
+        session_maker,
+        protocol_version=35,
+        capabilities=_v16_capabilities(now=now),
+        stack=_V7_STACK,
+        benchmark_capacity=_ACCEPTING_CAPACITY,
+    )
+
+    async with session_maker() as session, session.begin():
+        await popi_lane.apply_settings(
+            session,
+            PopiSettingsUpdate(
+                expected_version=0,
+                settings=PopiSettingsValues(
+                    mode="hybrid", disable_dueling_seasons=True
+                ),
+                reason="Block stranded rotation adoption",
+                actor="ops@test",
+                confirmation=popi_settings_confirmation("hybrid"),
+            ),
+            now=now,
+        )
+        stranded_id = await _seed_evaluating_v16_agent(
+            session,
+            name="stranded-rot",
+            miner_hotkey="5StrandedRot111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=3),
+        )
+        row = await session.get(Agent, stranded_id)
+        assert row is not None
+        row.status = AgentStatus.SCORED
+        deadline = now + timedelta(minutes=60)
+        session.add(
+            ValidatorTicket(
+                agent_id=stranded_id,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_V16,
+                slot_id="slot-5",
+                status=TicketStatus.ISSUED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=2,
+                issued_at=now - timedelta(minutes=10),
+                deadline=deadline,
+                attempt_count=2,
+                first_reported_at=None,
+                dueling_season_id=season_id,
+            )
+        )
+        await append_audit_entry(
+            session,
+            agent_id=stranded_id,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_REQUESTED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": DUELING_ROTATION_RETEST_BASIS,
+                "bench_version": _V16,
+                "run_id": "run-stranded-rot",
+                "replacement_deadline": deadline.isoformat(),
+            },
+            recorded_at=now - timedelta(minutes=10),
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert resp.status_code == 204, resp.text
+    async with session_maker() as session:
+        ticket = await session.get(
+            ValidatorTicket, (stranded_id, _V16, _VALIDATOR_HOTKEY)
+        )
+        assert ticket is not None
+        assert ticket.slot_id == "slot-5"
