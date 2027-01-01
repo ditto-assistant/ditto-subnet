@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from httpx import ASGITransport
 
 from ditto.api_server import factory
@@ -384,7 +385,7 @@ class TestDashboard:
         # Serving HTML at / must not shadow the API routes.
         app = create_api_server(make_api_server_config(dashboard_enabled=True))
         # 200 requires a DB; here we only assert the route exists (not 404).
-        assert any(getattr(r, "path", None) == path for r in app.routes)
+        assert any(r.path == path for r in iter_route_contexts(app.routes))
 
 
 @pytest.mark.usefixtures("fake_dist")
@@ -445,5 +446,6 @@ class TestDashboardMissingBuild:
         assert (await _get(app, "/assets/index-Ab12Cd34.js")).status_code == 404
         # The API itself is unaffected by the absent build.
         assert any(
-            getattr(r, "path", None) == "/api/v1/public/leaderboard" for r in app.routes
+            r.path == "/api/v1/public/leaderboard"
+            for r in iter_route_contexts(app.routes)
         )

@@ -256,8 +256,12 @@ async def test_other_popi_writes_use_the_verified_operator_too(
         await _send(api, f"{ADMIN}/capabilities", body, _none)
     assert signed.json()["created_by"] == SIGNED_IN
     logged = [r.getMessage() for r in caplog.records]
-    assert any("operator proof verified for POST" in m for m in logged)
-    assert any("operator proof missing for POST" in m for m in logged)
+    assert any(
+        f"operator proof verified for POST {ADMIN}/capabilities" in m for m in logged
+    )
+    assert any(
+        f"operator proof missing for POST {ADMIN}/capabilities" in m for m in logged
+    )
     assert not any(SIGNED_IN in m or CLAIMED in m for m in logged)
 
 
@@ -311,7 +315,7 @@ async def test_require_refuses_every_bad_proof(
     assert resp.status_code == 403, resp.text
     assert await _log(session_maker) == before
     [(route, seen, refused)] = await _alerts(session_maker)
-    assert route.endswith("/receipts/{receipt_id}/update")
+    assert route == f"{ADMIN}/receipts/{{receipt_id}}/update"
     assert (seen, refused) == (outcome, True)
 
 
@@ -334,7 +338,7 @@ def test_the_list_above_has_every_popi_write() -> None:
         (method, route.path)
         for route in admin_popi.router.routes
         if isinstance(route, APIRoute)
-        for method in route.methods
+        for method in route.methods or ()
         if method != "GET"
     }
     assert len(routes) == len(WRITES)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, RouteContext, iter_route_contexts
 
 from ditto.api_server import create_api_server
 from ditto.api_server.bounty_credits import (
@@ -105,14 +105,17 @@ def references(name: str) -> dict[str, list[str]]:
     return found
 
 
-def admin_route(endpoint: str) -> APIRoute:
+def admin_route(endpoint: str) -> RouteContext:
     """The one route served by the bounty endpoint function ``endpoint``."""
     [route] = [
         route
-        for route in create_api_server(make_api_server_config()).routes
-        if isinstance(route, APIRoute)
-        and route.endpoint.__module__ == "ditto.api_server.endpoints.bounties"
-        and route.endpoint.__name__ == endpoint
+        for route in iter_route_contexts(
+            create_api_server(make_api_server_config()).routes
+        )
+        if isinstance(route.original_route, APIRoute)
+        and route.original_route.endpoint.__module__
+        == "ditto.api_server.endpoints.bounties"
+        and route.original_route.endpoint.__name__ == endpoint
     ]
     # An operator write: the admin token and a proof-backed Backroom operator.
     called = {dependency.call for dependency in route.dependant.dependencies}

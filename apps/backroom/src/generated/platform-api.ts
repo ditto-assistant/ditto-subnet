@@ -23747,14 +23747,20 @@ export interface components {
         };
         /** Body_set_miner_avatar_api_v1_miner_avatars_post */
         Body_set_miner_avatar_api_v1_miner_avatars_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /** Payload */
             payload: string;
         };
         /** Body_set_my_avatar_api_v1_me_avatar_post */
         Body_set_my_avatar_api_v1_me_avatar_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_upload_agent_api_v1_upload_agent_post */
@@ -23763,6 +23769,7 @@ export interface components {
             admission_token?: string | null;
             /**
              * Agent Tar
+             * Format: binary
              * @description gzipped tarball, <=20 MB
              */
             agent_tar: string;

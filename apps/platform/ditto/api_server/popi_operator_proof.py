@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_server.operator_proof import OperatorIdentity, observe_operator_proof
+from ditto.api_server.route_template import matched_route_template
 from ditto.db.models import WatcherEvent
 from ditto.db.queries.watcher_events import (
     count_actor_watcher_events_since,
@@ -54,7 +55,7 @@ async def _raise_alert(
     request: Request, operator: OperatorIdentity, *, refused: bool
 ) -> None:
     """Append one watcher event. Names no operator: this one is not verified."""
-    route = request.scope["route"].path
+    route = matched_route_template(request)
     details = {
         "method": request.method,
         "route": route,

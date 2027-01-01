@@ -31,6 +31,7 @@ from ditto.api_models.screener_review_settings import ScreenerReviewSettings
 from ditto.api_models.track_share_settings import TrackShareSettings
 from ditto.api_models.treasury_settings import TreasurySettings, public_wallet_address
 from ditto.api_models.validator_slot_settings import ValidatorSlotSettings
+from ditto.api_server.route_template import matched_route_template
 from ditto.db.models import AdminActivity, AdminActivityOutcome
 
 logger = logging.getLogger(__name__)
@@ -385,7 +386,7 @@ async def begin_admin_activity(request: Request) -> None:
     except (ValueError, UnicodeDecodeError):
         body = {}
     # Use the matched template, never a URL containing arbitrary private identifiers.
-    action = request.scope["route"].path
+    action = matched_route_template(request)
     details = public_details(action, body)
     details.update(public_details(action, request.path_params))
     authenticated_actor = getattr(request.state, "authenticated_admin_actor", None)
