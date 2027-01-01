@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.601.1 (2027-01-01)
+
+### Bug Fixes
+
+- **platform**: Enforce disable_dueling_seasons on rotation and backfill
+  ([#4092](https://github.com/ditto-assistant/ditto-subnet/pull/4092),
+  [`b676fc1`](https://github.com/ditto-assistant/ditto-subnet/commit/b676fc15aa56549b11384ff0c4ea8efa2614e89b))
+
+
 ## v0.601.0 (2026-12-31)
 
 ### Chores
