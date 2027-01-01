@@ -17,8 +17,14 @@ export const uploadCreditGrantSchema = z.object({
   original_amount_rao: z.number().int().nonnegative(),
   reason: z.string(),
   granted_by: z.string(),
-  // Anything but verified: granted_by is only the name the request gave.
-  operator_proof: z.enum(['verified', 'missing', 'invalid', 'unavailable']),
+  // Anything but verified / automated_sla_policy: granted_by is only the name the request gave.
+  operator_proof: z.enum([
+    'verified',
+    'missing',
+    'invalid',
+    'unavailable',
+    'automated_sla_policy',
+  ]),
   granted_at: z.string(),
   state: z.enum(['unspent', 'spent', 'expired']),
   expires_at: z.string(),
