@@ -1,5 +1,6 @@
 ###############################################################################
-# Bare-metal screener identity.
+# Bare-metal screener identity. RETIRED: subnet-screener-1 was cancelled on
+# 2026-11-14, so production keeps enable_screener_fleet_x509_identity off.
 #
 # Hetzner cannot provide a Google ambient identity. This pool trusts one
 # operator-owned CA and accepts only the exact URI SAN assigned to
@@ -26,8 +27,9 @@ resource "google_project_iam_member" "terraform_apply_iam_read" {
   member   = "serviceAccount:github-actions-terraform-apply@${var.project}.iam.gserviceaccount.com"
 }
 
+# Every external pool below shares this grant, so it outlives the Hetzner identity.
 resource "google_project_iam_member" "screener_fleet_x509_pool_viewer" {
-  count   = (var.enable_screener_fleet_x509_identity || var.generator_scorer_aws_account_id != "" || var.cpm_scorer_aws_account_id != "") ? 1 : 0
+  count   = (var.enable_screener_fleet_x509_identity || var.enable_screener_aws_identity || var.generator_scorer_aws_account_id != "" || var.cpm_scorer_aws_account_id != "") ? 1 : 0
   project = var.project
   role    = "roles/iam.workloadIdentityPoolViewer"
   member  = "serviceAccount:github-actions-terraform-apply@${var.project}.iam.gserviceaccount.com"

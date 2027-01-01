@@ -100,8 +100,28 @@ happens automatically; each step is a reviewed operator action.
    `primary_wake_requested`, `AWS_PRIMARY_WAKING`, a ready heartbeat, a
    signed verdict, and the host stopping again about 15 min later. Then stop
    the controller briefly to confirm the GCE watchdog still serves backlog.
-9. **Retire Hetzner.** Set `subnet-screener-1` to `draining`, wait for its
-   leases to finish, then cancel the Robot server (#3062657).
+9. **Retire Hetzner.** Robot server #3062657 (`subnet-screener-1`) was cancelled
+   on 2026-11-14. It is not rollback capacity; GCE is the remaining fallback.
+   Its Google identity is off in `prod.auto.tfvars`, but the live resources stay
+   until an authorized operator removes them, because CI refuses any plan with
+   IAM changes. Follow [the operator procedure](../infra/docs/ci-bootstrap.md) for
+   `gcp-platform` with `screener_fleet_x509_identity_enabled=false`. Approve only
+   if the plan destroys exactly these and changes nothing else:
+
+   - `google_service_account.screener_fleet_x509[0]`
+   - `google_service_account_iam_member.screener_fleet_x509_impersonation[0]`
+   - `google_iam_workload_identity_pool.screener_fleet_x509[0]` and its provider
+   - `google_secret_manager_secret_iam_member.screener_fleet_x509_source_review[0]`,
+     `..._ditto_inference_review[0]` and `..._probe_review[0]`
+
+   The `screener_fleet_x509_*` outputs become empty. If the plan also shows the
+   access split from #3962, that has not been applied yet; do it first.
+   `screener_fleet_x509_pool_viewer[0]`, every `screener_aws` resource and every VM
+   must be unchanged. Google keeps deleted pool and service-account IDs reserved
+   for 30 days, so a future bare-metal node needs its own IDs, as node 2 has.
+   Until that apply, an untargeted `gcp-platform` plan contains these removals and
+   CI will not apply it. For an unrelated routine change in the meantime, dispatch
+   the plan with `screener_fleet_x509_identity_enabled=true`.
 
 ## Operate
 
