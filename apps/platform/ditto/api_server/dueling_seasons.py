@@ -369,6 +369,30 @@ async def season_candidates(
 # --- lifecycle --------------------------------------------------------------
 
 
+async def _dueling_seasons_disabled(session: AsyncSession) -> bool:
+    from ditto.api_server import popi as popi_lane
+
+    popi_settings, _ = await popi_lane.load_settings(session)
+    return popi_settings.disable_dueling_seasons
+
+
+async def _awaiting_operator_rotation_successor(
+    session: AsyncSession, bench_version: int
+) -> bool:
+    """Whether ``bench_version`` has no open season only because an operator
+    explicitly rotated out its last season and awaits its replacement."""
+    latest = await session.scalar(
+        select(DuelingSeason)
+        .where(
+            DuelingSeason.bench_version == bench_version,
+            DuelingSeason.status.in_(("closed", "revealed")),
+        )
+        .order_by(DuelingSeason.season_index.desc())
+        .limit(1)
+    )
+    return latest is not None and latest.rotation_requested_at is not None
+
+
 async def open_season(
     session: AsyncSession, bench_version: int, *, for_update: bool = False
 ) -> DuelingSeason | None:
@@ -625,9 +649,21 @@ async def _open(
     # Read the board as it stands at the close, before the season opens:
     # opening advances the score window, and an agent scored after the last
     # opening cohort was picked drops out of the board with it.
-    cohort = await read_rotation_cohort(session, season)
-    catchup_candidates = await _catchup_candidates(
-        session, season, settings=resolved.settings
+    seasons_disabled = await _dueling_seasons_disabled(session)
+    cohort = (
+        RotationCohort(members=(), source="none")
+        if seasons_disabled
+        else await read_rotation_cohort(session, season)
+    )
+    catchup_candidates = (
+        CatchupCandidates(
+            closed_season_id=None,
+            board=(),
+            missing=(),
+            skipped="dueling seasons disabled by PoPI",
+        )
+        if seasons_disabled
+        else await _catchup_candidates(session, season, settings=resolved.settings)
     )
     block, block_hash = anchor
     season.anchor_block = block
@@ -754,6 +790,10 @@ async def queue_rotation_retests(
     from ditto.db.queries.score_retests import queue_dueling_rotation_retests
 
     rotation: dict[str, Any] = {"queued_at": now.isoformat()}
+    if await _dueling_seasons_disabled(session):
+        rotation.update(queued=0, skipped="dueling seasons disabled by PoPI")
+        season.detail = {**(season.detail or {}), "rotation": rotation}
+        return rotation
     if cohort is None:
         cohort = await read_rotation_cohort(session, season)
     if cohort.error is not None:
@@ -1404,7 +1444,9 @@ async def queue_catchup_retests(
         "max_agents": settings.season_catchup_max_agents,
         "budget_usd": settings.season_catchup_budget_usd,
     }
-    if not settings.season_catchup_enabled:
+    if await _dueling_seasons_disabled(session):
+        record["skipped"] = "dueling seasons disabled by PoPI"
+    elif not settings.season_catchup_enabled:
         record["skipped"] = "season_catchup_enabled is off"
     elif candidates.skipped is not None:
         record["skipped"] = candidates.skipped
@@ -1557,6 +1599,9 @@ async def queue_cleared_hold_retest(
     record: dict[str, Any] = {"queued": 0}
     try:
         async with session.begin_nested():
+            if await _dueling_seasons_disabled(session):
+                record["skipped"] = "dueling seasons disabled by PoPI"
+                return record
             agent = await session.get(Agent, agent_id)
             if agent is None or agent.status not in (
                 AgentStatus.SCORED,
@@ -1640,6 +1685,9 @@ async def queue_stale_quorum_retests(
         return record
     try:
         async with session.begin_nested():
+            if await _dueling_seasons_disabled(session):
+                record["skipped"] = "dueling seasons disabled by PoPI"
+                return record
             season = await open_season(session, bench_version)
             if season is None or season.shadow:
                 record["skipped"] = "no authoritative dueling season is open"
@@ -2107,6 +2155,7 @@ async def advance_seasons(
     resolved: ResolvedSettings,
     position: ChainPosition,
     now: datetime,
+    disable_dueling_seasons: bool | None = None,
 ) -> list[str]:
     """Apply every due season transition at this chain position (caller
     commits). Idempotent at the same position. Every lock is taken in
@@ -2114,6 +2163,11 @@ async def advance_seasons(
     from ditto.api_server.generator_rounds import round_clock
 
     settings = resolved.settings
+    seasons_disabled = (
+        await _dueling_seasons_disabled(session)
+        if disable_dueling_seasons is None
+        else disable_dueling_seasons
+    )
     notes: list[str] = []
     target = await dueling_target(session, settings)
     clock = await round_clock(
@@ -2146,6 +2200,11 @@ async def advance_seasons(
         elif season.rotation_requested_at is not None and season.rotation_immediate:
             reason = f"rotated immediately: {season.rotation_reason}"
         elif season.closes_at_round is not None and season.closes_at_round <= current:
+            if seasons_disabled and season.rotation_requested_at is None:
+                # PoPI disable_dueling_seasons freezes automatic rotation while
+                # keeping the open season alive so fresh v16+ agents can still
+                # receive dueling slices in hybrid mode.
+                continue
             idle = (
                 await idle_season_extension(
                     session,
@@ -2272,6 +2331,19 @@ async def advance_seasons(
             _void(season, f"cannot open: {target.blocked}")
             notes.append(f"{label}: void ({target.blocked})")
             continue
+        if seasons_disabled:
+            live_for_version = await open_season(session, season.bench_version)
+            operator_rotation_pending = (
+                live_for_version.rotation_requested_at is not None
+                if live_for_version is not None
+                else await _awaiting_operator_rotation_successor(
+                    session, season.bench_version
+                )
+            )
+            if not operator_rotation_pending:
+                _void(season, "dueling seasons disabled by PoPI")
+                notes.append(f"{label}: void (dueling seasons disabled by PoPI)")
+                continue
         if season.season_index != current:
             continue
         committed_epoch = int((season.detail or {}).get("committed_epoch_index", -1))
@@ -2301,93 +2373,102 @@ async def advance_seasons(
     if target.blocked is None and target.bench_version is not None:
         await session.flush()
         live = await open_season(session, target.bench_version)
-        next_index = (
-            live.closes_at_round
-            if live is not None and live.closes_at_round is not None
-            else current + 1
-        )
-        next_index = max(next_index, current + 1)
-        committed = await session.scalar(
-            select(DuelingSeason)
-            .where(
-                DuelingSeason.bench_version == target.bench_version,
-                DuelingSeason.status == "committed",
+        commit_allowed = not seasons_disabled or (
+            live.rotation_requested_at is not None
+            if live is not None
+            else await _awaiting_operator_rotation_successor(
+                session, target.bench_version
             )
-            .with_for_update()
         )
-        if (
-            live is not None
-            and live.closes_at_round is not None
-            and live.closes_at_round <= current
-            and committed is not None
-            and committed.season_index == current
-        ):
-            # The live season's close is deferred until this round's
-            # committed successor can open: keep it, it opens mid-round.
-            next_index = current
-        if committed is not None and committed.season_index != next_index:
-            _void(committed, f"season boundary moved to round {next_index}")
-            notes.append(f"season {committed.season_index}: void (boundary moved)")
-            await session.flush()
-            committed = None
-        if committed is None:
-            already = await session.scalar(
+        if commit_allowed:
+            next_index = (
+                live.closes_at_round
+                if live is not None and live.closes_at_round is not None
+                else current + 1
+            )
+            next_index = max(next_index, current + 1)
+            committed = await session.scalar(
                 select(DuelingSeason)
                 .where(
                     DuelingSeason.bench_version == target.bench_version,
-                    DuelingSeason.season_index == next_index,
+                    DuelingSeason.status == "committed",
                 )
                 .with_for_update()
             )
             if (
-                already is not None
-                and already.status == "void"
-                and already.opened_at is None
+                live is not None
+                and live.closes_at_round is not None
+                and live.closes_at_round <= current
+                and committed is not None
+                and committed.season_index == current
             ):
-                # A season voided before it opened (its boundary has not come
-                # yet) is recommitted on a fresh secret rather than leaving
-                # its round without a season.
-                await session.execute(
-                    delete(DuelingSeasonBattery).where(
-                        DuelingSeasonBattery.season_id == already.id
+                # The live season's close is deferred until this round's
+                # committed successor can open: keep it, it opens mid-round.
+                next_index = current
+            if committed is not None and committed.season_index != next_index:
+                _void(committed, f"season boundary moved to round {next_index}")
+                notes.append(f"season {committed.season_index}: void (boundary moved)")
+                await session.flush()
+                committed = None
+            if committed is None:
+                already = await session.scalar(
+                    select(DuelingSeason)
+                    .where(
+                        DuelingSeason.bench_version == target.bench_version,
+                        DuelingSeason.season_index == next_index,
                     )
+                    .with_for_update()
                 )
-                await session.delete(already)
-                await session.flush()
-                notes.append(
-                    f"season {next_index}: void season replaced by a fresh commit"
+                if (
+                    already is not None
+                    and already.status == "void"
+                    and already.opened_at is None
+                ):
+                    # A season voided before it opened (its boundary has not come
+                    # yet) is recommitted on a fresh secret rather than leaving
+                    # its round without a season.
+                    await session.execute(
+                        delete(DuelingSeasonBattery).where(
+                            DuelingSeasonBattery.season_id == already.id
+                        )
+                    )
+                    await session.delete(already)
+                    await session.flush()
+                    notes.append(
+                        f"season {next_index}: void season replaced by a fresh commit"
+                    )
+                    already = None
+                if already is None:
+                    committed = _commit_season(
+                        bench_version=target.bench_version,
+                        shadow=target.shadow,
+                        season_index=next_index,
+                        resolved=resolved,
+                        position=position,
+                        now=now,
+                    )
+                    if live is not None:
+                        committed.detail = {
+                            **(committed.detail or {}),
+                            "excluded_submissions": list(
+                                (live.detail or {}).get("substituted_submissions", ())
+                            ),
+                        }
+                    session.add(committed)
+                    await session.flush()
+                    notes.append(
+                        f"season {next_index} v{target.bench_version}: committed"
+                        + (" (shadow)" if target.shadow else "")
+                    )
+            if committed is not None:
+                queued = await _queue_batteries(
+                    session, committed, resolved=resolved, now=now
                 )
-                already = None
-            if already is None:
-                committed = _commit_season(
-                    bench_version=target.bench_version,
-                    shadow=target.shadow,
-                    season_index=next_index,
-                    resolved=resolved,
-                    position=position,
-                    now=now,
-                )
-                if live is not None:
-                    committed.detail = {
-                        **(committed.detail or {}),
-                        "excluded_submissions": list(
-                            (live.detail or {}).get("substituted_submissions", ())
-                        ),
-                    }
-                session.add(committed)
-                await session.flush()
-                notes.append(
-                    f"season {next_index} v{target.bench_version}: committed"
-                    + (" (shadow)" if target.shadow else "")
-                )
-        if committed is not None:
-            queued = await _queue_batteries(
-                session, committed, resolved=resolved, now=now
-            )
-            if queued:
-                notes.append(
-                    f"season {committed.season_index}: {queued} battery candidate(s)"
-                )
+                if queued:
+                    notes.append(
+                        f"season {committed.season_index}: "
+                        f"{queued} battery candidate(s)"
+                    )
     await session.flush()
     # Close on-chain commitment publication for seasons that left committed.
     notes.extend(await settle_season_commitment_publications(session))
@@ -3115,6 +3196,7 @@ async def prewarm_dueling_slices(
     remaining = max(0, min(max_new, PREWARM_DUELING_PENDING_CAP - pending_count))
 
     from ditto.api_models.ticket_status import TicketStatus
+    from ditto.api_server import popi as popi_lane
     from ditto.api_server.confirmation_seed_anchor import anchor_season_key
     from ditto.api_server.continual_retest_settings import settings_from_row
     from ditto.api_server.onchain_seed import derive_validator_seed
@@ -3148,8 +3230,13 @@ async def prewarm_dueling_slices(
         scoring_retry_ticket,
     )
 
+    popi_settings, _ = await popi_lane.load_settings(session)
     retest_settings = settings_from_row(
         await latest_continual_retest_settings_revision(session)
+    )
+    skip_shared_duel_prewarm = popi_settings.disable_dueling_seasons and (
+        popi_settings.disable_continual_retests
+        or popi_settings.disable_top5_confirmations
     )
     heartbeats: list[ValidatorHeartbeat] | None = None
     retest_events_cache: dict[str, dict[UUID, Any]] = {}
@@ -3166,7 +3253,11 @@ async def prewarm_dueling_slices(
             retest_settings, bench_version=bench_version
         )
         season_anchor_pinned = False
-        if duel_count is not None and not season.shadow:
+        if (
+            duel_count is not None
+            and not season.shadow
+            and not skip_shared_duel_prewarm
+        ):
             season_key = await anchor_season_key(session, bench_version)
             anchor = await session.scalar(
                 select(ConfirmationSeedAnchor)
@@ -3241,11 +3332,14 @@ async def prewarm_dueling_slices(
                     now_cmp = now_cmp.replace(tzinfo=opened.tzinfo)
                 within_anchor_grace = now_cmp - opened < ROTATION_ANCHOR_GRACE
             prewarm_canonical_rotations = (
-                season.shadow
-                or not rotation_seeds_active(
-                    retest_settings, bench_version=bench_version
+                not popi_settings.disable_dueling_seasons
+                and (
+                    season.shadow
+                    or not rotation_seeds_active(
+                        retest_settings, bench_version=bench_version
+                    )
+                    or (not season_anchor_pinned and not within_anchor_grace)
                 )
-                or (not season_anchor_pinned and not within_anchor_grace)
             )
             rotation_pairs: list[tuple[UUID, str]] = []
             if prewarm_canonical_rotations:

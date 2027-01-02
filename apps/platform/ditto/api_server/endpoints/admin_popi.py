@@ -14,7 +14,7 @@ receipt change is logged in public.
 from __future__ import annotations
 
 import inspect
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
@@ -47,6 +47,7 @@ from ditto.api_models.popi import (
     PopiRewardDecisionRequest,
     PopiSettingsUpdate,
     PopiSettingsView,
+    PopiSlaAutoCreditLoopRuntime,
     PopiStatusResponse,
     PopiTrack,
 )
@@ -72,6 +73,7 @@ from ditto.api_server.popi_operator_proof import (
 )
 from ditto.api_server.popi_ready import build_ready_to_reward
 from ditto.api_server.pricing import PriceOracle
+from ditto.api_server.sla_auto_credit_loop import count_sla_auto_credits_since
 from ditto.db.models import PopiCapability, PopiEvaluation, PopiReceipt
 
 router = APIRouter(prefix="/admin/popi", tags=["admin"])
@@ -99,15 +101,43 @@ async def get_popi_status(
     operator: Annotated[OperatorIdentity, Depends(observe_operator_proof)],
     session: SessionDep,
 ) -> PopiStatusResponse:
+    now = datetime.now(UTC)
+    values, _ = await lane.load_settings(session)
     loop = getattr(request.app.state, "popi_council_loop", None)
-    council_runtime = None
-    if loop is not None:
-        values, _ = await lane.load_settings(session)
-        council_runtime = loop.runtime(
+    council_runtime = (
+        loop.runtime(
             mode=values.mode,
             council_loop_enabled=values.council_loop_enabled,
         )
-    status = await lane.build_status(session, council_loop=council_runtime)
+        if loop is not None
+        else None
+    )
+    granted_last_24h = await count_sla_auto_credits_since(
+        session, since=now - timedelta(hours=24)
+    )
+    sla_loop = getattr(request.app.state, "sla_auto_credit_loop", None)
+    sla_runtime = (
+        sla_loop.runtime(
+            enabled=values.sla_auto_credit_enabled,
+            wait_hours=values.sla_auto_credit_wait_hours,
+            daily_cap=values.sla_auto_credit_daily_cap,
+            granted_last_24h=granted_last_24h,
+        )
+        if sla_loop is not None
+        else PopiSlaAutoCreditLoopRuntime(
+            running=False,
+            enabled=values.sla_auto_credit_enabled,
+            wait_hours=values.sla_auto_credit_wait_hours,
+            daily_cap=values.sla_auto_credit_daily_cap,
+            granted_last_24h=granted_last_24h,
+        )
+    )
+    status = await lane.build_status(
+        session,
+        as_of=now,
+        council_loop=council_runtime,
+        sla_auto_credit_loop=sla_runtime,
+    )
     return status.model_copy(
         update={
             "operator_proof": operator.outcome,

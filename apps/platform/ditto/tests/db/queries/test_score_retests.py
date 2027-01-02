@@ -1165,9 +1165,20 @@ async def _seed_stranded_replacement(
     first_reported_at: datetime | None = None,
     bench_version: int = 16,
     with_grant: bool = False,
+    basis: str | None = None,
 ) -> tuple[UUID, ValidatorTicket]:
     agent_id = uuid4()
     deadline = _NOW + timedelta(minutes=90)
+    payload: dict[str, Any] = {
+        "request_id": str(uuid4()),
+        "actor": "operator",
+        "reason": "infra replacement",
+        "bench_version": bench_version,
+        "run_id": "run-orig",
+        "replacement_deadline": deadline.isoformat(),
+    }
+    if basis is not None:
+        payload["basis"] = basis
     async with session.begin():
         session.add(
             Agent(
@@ -1201,14 +1212,7 @@ async def _seed_stranded_replacement(
             agent_id=agent_id,
             validator_hotkey=_HOTKEY,
             event=EVENT_SCORE_RETEST_REQUESTED,
-            payload={
-                "request_id": str(uuid4()),
-                "actor": "operator",
-                "reason": "infra replacement",
-                "bench_version": bench_version,
-                "run_id": "run-orig",
-                "replacement_deadline": deadline.isoformat(),
-            },
+            payload=payload,
             recorded_at=_NOW - timedelta(minutes=30),
         )
         if with_grant:
@@ -1416,3 +1420,229 @@ class TestStrandedScoreRetestAdoption:
                 )
             assert adopted is not None
             assert adopted.slot_id == "slot-1"
+
+    async def test_excluded_bases_blocks_stranded_rotation_adoption_and_skips_lock(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.db.queries.score_retests as sr
+
+        lock_spy = AsyncMock(wraps=sr.try_lock_validator)
+        monkeypatch.setattr(sr, "try_lock_validator", lock_spy)
+
+        async with session_maker() as session:
+            rotation_id, _ = await _seed_stranded_replacement(
+                session,
+                slot_id="slot-2",
+                basis=DUELING_ROTATION_RETEST_BASIS,
+            )
+
+            async with session.begin():
+                blocked = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                    excluded_bases=(DUELING_ROTATION_RETEST_BASIS,),
+                )
+            assert blocked is None
+            assert lock_spy.await_count == 0
+
+            # Operator retest is still adopted even while rotation is excluded.
+            operator_id, _ = await _seed_stranded_replacement(
+                session,
+                slot_id="slot-5",
+                basis="statistical_outlier",
+            )
+            async with session.begin():
+                adopted = await adopt_stranded_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    eligible_non_reserved_slots=("slot-0", "slot-1"),
+                    funded_slots=("slot-0", "slot-1", "slot-2"),
+                    excluded_bases=(DUELING_ROTATION_RETEST_BASIS,),
+                )
+            assert adopted is not None
+            assert adopted.agent_id == operator_id
+            assert adopted.agent_id != rotation_id
+
+    async def test_excluded_bases_skips_queued_rotation_and_allows_operator(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.db.queries.score_retests as sr
+
+        lock_spy = AsyncMock(wraps=sr.try_lock_validator)
+        monkeypatch.setattr(sr, "try_lock_validator", lock_spy)
+
+        async with session_maker() as session:
+            rotation_agents = [uuid4(), uuid4(), uuid4()]
+            async with session.begin():
+                for idx, (aid, source) in enumerate(
+                    zip(
+                        rotation_agents,
+                        ("board", "off_board", "stale_quorum"),
+                        strict=True,
+                    )
+                ):
+                    session.add(
+                        Agent(
+                            agent_id=aid,
+                            miner_hotkey=f"miner-rot-{idx}",
+                            name=f"rot-{source}",
+                            sha256=f"{idx + 10:02x}" * 32,
+                            status=AgentStatus.SCORED,
+                            screening_policy_version=SCREENING_POLICY_VERSION,
+                            created_at=_NOW - timedelta(days=1),
+                        )
+                    )
+                    session.add(
+                        ValidatorTicket(
+                            agent_id=aid,
+                            validator_hotkey=_HOTKEY,
+                            bench_version=16,
+                            slot_id="slot-0",
+                            status=TicketStatus.SCORED,
+                            purpose=TicketPurpose.CANONICAL_QUORUM,
+                            purpose_revision=1,
+                            issued_at=_NOW - timedelta(hours=3),
+                            deadline=_NOW - timedelta(hours=2),
+                            attempt_count=1,
+                            manual_retry_grants=0,
+                            infra_retry_grants=0,
+                        )
+                    )
+                    session.add(
+                        Score(
+                            agent_id=aid,
+                            validator_hotkey=_HOTKEY,
+                            bench_version=16,
+                            run_id=f"run-rot-{idx}",
+                            composite=0.75,
+                            memory_mean=0.75,
+                            tool_mean=0.75,
+                            median_ms=100,
+                            n=100,
+                            seed=100 + idx,
+                            signature="0x" + "00" * 64,
+                            generated_at=_NOW - timedelta(hours=2),
+                        )
+                    )
+                    await append_audit_entry(
+                        session,
+                        agent_id=aid,
+                        validator_hotkey=_HOTKEY,
+                        event=EVENT_SCORE_RETEST_QUEUED,
+                        payload={
+                            "request_id": str(uuid4()),
+                            "basis": DUELING_ROTATION_RETEST_BASIS,
+                            "catch_up": True,
+                            "catch_up_source": source,
+                            "bench_version": 16,
+                            "run_id": f"run-rot-{idx}",
+                        },
+                        recorded_at=_NOW - timedelta(minutes=10 - idx),
+                    )
+
+            async with session.begin():
+                latest = await latest_retest_events_for_validator(
+                    session, validator_hotkey=_HOTKEY
+                )
+                assert not sr.retest_probe_may_enter_lock(
+                    latest,
+                    required_basis=None,
+                    excluded_bases=(DUELING_ROTATION_RETEST_BASIS,),
+                )
+                promoted = await activate_next_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    excluded_bases=(DUELING_ROTATION_RETEST_BASIS,),
+                    prefetched_latest=latest,
+                )
+            assert promoted is None
+            assert lock_spy.await_count == 0
+
+            # Add an operator retest: with rotation excluded, operator retest promotes
+            # instead of being shadowed by priority-0 rotation entries.
+            operator_agent = uuid4()
+            async with session.begin():
+                session.add(
+                    Agent(
+                        agent_id=operator_agent,
+                        miner_hotkey="miner-op-1",
+                        name="op-agent",
+                        sha256="ee" * 32,
+                        status=AgentStatus.SCORED,
+                        screening_policy_version=SCREENING_POLICY_VERSION,
+                        created_at=_NOW - timedelta(days=1),
+                    )
+                )
+                session.add(
+                    ValidatorTicket(
+                        agent_id=operator_agent,
+                        validator_hotkey=_HOTKEY,
+                        bench_version=16,
+                        slot_id="slot-0",
+                        status=TicketStatus.SCORED,
+                        purpose=TicketPurpose.CANONICAL_QUORUM,
+                        purpose_revision=1,
+                        issued_at=_NOW - timedelta(hours=3),
+                        deadline=_NOW - timedelta(hours=2),
+                        attempt_count=1,
+                        manual_retry_grants=0,
+                        infra_retry_grants=0,
+                    )
+                )
+                session.add(
+                    Score(
+                        agent_id=operator_agent,
+                        validator_hotkey=_HOTKEY,
+                        bench_version=16,
+                        run_id="run-op-1",
+                        composite=0.72,
+                        memory_mean=0.72,
+                        tool_mean=0.72,
+                        median_ms=100,
+                        n=100,
+                        seed=555,
+                        signature="0x" + "00" * 64,
+                        generated_at=_NOW - timedelta(hours=2),
+                    )
+                )
+                await append_audit_entry(
+                    session,
+                    agent_id=operator_agent,
+                    validator_hotkey=_HOTKEY,
+                    event=EVENT_SCORE_RETEST_QUEUED,
+                    payload={
+                        "request_id": str(uuid4()),
+                        "basis": "statistical_outlier",
+                        "bench_version": 16,
+                        "run_id": "run-op-1",
+                    },
+                    recorded_at=_NOW - timedelta(minutes=1),
+                )
+
+            async with session.begin():
+                promoted = await activate_next_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda v: v == 16,
+                    slot_id="slot-0",
+                    excluded_bases=(DUELING_ROTATION_RETEST_BASIS,),
+                )
+            assert promoted is not None
+            assert promoted.agent_id == operator_agent
+            assert lock_spy.await_count == 1

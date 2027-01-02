@@ -159,6 +159,9 @@ export const popiSettingsValuesSchema = z.object({
   disable_top5_confirmations: z.boolean(),
   single_pass_generator_gate: z.boolean(),
   council_loop_enabled: z.boolean().default(true),
+  sla_auto_credit_enabled: z.boolean().default(false),
+  sla_auto_credit_wait_hours: z.number().int().min(1).max(720).default(48),
+  sla_auto_credit_daily_cap: z.number().int().min(1).max(500).default(25),
   agent_stage1_quorum: z.number().int().min(1).max(3),
   security_target_repos: z.array(targetRepo).min(1).max(32).optional(),
   track_instructions: popiTrackInstructionsMapSchema.optional(),
@@ -197,6 +200,20 @@ export const popiCouncilLoopRuntimeSchema = z.object({
   backoff_count: z.number().int().default(0),
 })
 
+export const popiSlaAutoCreditLoopRuntimeSchema = z.object({
+  running: z.boolean().default(false),
+  enabled: z.boolean().default(false),
+  wait_hours: z.number().int().default(48),
+  daily_cap: z.number().int().default(25),
+  granted_last_24h: z.number().int().default(0),
+  interval_seconds: z.number().default(300),
+  last_tick_started_at: z.string().nullable().optional(),
+  last_tick_finished_at: z.string().nullable().optional(),
+  last_skip_reason: z.string().nullable().optional(),
+  last_tick_counters: z.record(z.string(), z.number().int()).default({}),
+  last_tick_error: z.string().nullable().optional(),
+})
+
 export const popiStatusResponseSchema = z.object({
   settings_view: popiSettingsViewSchema,
   as_of: z.string(),
@@ -225,6 +242,7 @@ export const popiStatusResponseSchema = z.object({
   recent_audit: z.array(z.record(z.string(), z.unknown())),
   security_track_policy: z.record(z.string(), z.unknown()).optional(),
   council_loop: popiCouncilLoopRuntimeSchema.nullable().optional(),
+  sla_auto_credit_loop: popiSlaAutoCreditLoopRuntimeSchema.nullable().optional(),
 })
 
 export const popiTracksResponseSchema = z.object({
@@ -367,10 +385,16 @@ export const setPopiSettingsInputSchema = z
         track_instructions: true,
         impact_thresholds: true,
         council_loop_enabled: true,
+        sla_auto_credit_enabled: true,
+        sla_auto_credit_wait_hours: true,
+        sla_auto_credit_daily_cap: true,
         contribution_policy: true,
       })
       .extend({
         council_loop_enabled: z.boolean(),
+        sla_auto_credit_enabled: z.boolean(),
+        sla_auto_credit_wait_hours: z.number().int().min(1).max(720),
+        sla_auto_credit_daily_cap: z.number().int().min(1).max(500),
         impact_thresholds: popiImpactThresholdsSchema.partial().strict(),
         contribution_policy: popiContributionPolicySchema.partial().strict(),
         track_instructions: z.partialRecord(

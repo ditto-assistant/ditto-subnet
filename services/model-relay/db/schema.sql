@@ -8067,6 +8067,9 @@ CREATE TABLE public.popi_settings (
     impact_thresholds jsonb,
     contribution_popi_share_bps integer DEFAULT 0 NOT NULL,
     contribution_policy jsonb,
+    sla_auto_credit_enabled boolean DEFAULT false NOT NULL,
+    sla_auto_credit_wait_hours integer DEFAULT 48 NOT NULL,
+    sla_auto_credit_daily_cap integer DEFAULT 25 NOT NULL,
     CONSTRAINT ck_popi_settings_popi_settings_agent_bps_check CHECK (((agent_popi_share_bps >= 0) AND (agent_popi_share_bps <= 10000))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_floor_check CHECK (((agent_gate_quality_floor >= (0)::double precision) AND (agent_gate_quality_floor <= (1.0)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_agent_stage1_quorum_check CHECK (((agent_stage1_quorum >= 1) AND (agent_stage1_quorum <= 3))),
@@ -8088,6 +8091,8 @@ CREATE TABLE public.popi_settings (
     CONSTRAINT ck_popi_settings_popi_settings_security_target_check CHECK (((security_target_active_credits > (0)::double precision) AND (security_target_active_credits <= (100000)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_security_target_repos_check CHECK (((security_target_repos IS NULL) OR ((jsonb_typeof(security_target_repos) = 'array'::text) AND (jsonb_array_length(security_target_repos) >= 1)))),
     CONSTRAINT ck_popi_settings_popi_settings_singleton_check CHECK ((id = 1)),
+    CONSTRAINT ck_popi_settings_popi_settings_sla_auto_credit_daily_cap_check CHECK (((sla_auto_credit_daily_cap >= 1) AND (sla_auto_credit_daily_cap <= 500))),
+    CONSTRAINT ck_popi_settings_popi_settings_sla_auto_credit_wait_hours_check CHECK (((sla_auto_credit_wait_hours >= 1) AND (sla_auto_credit_wait_hours <= 720))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_curve_check CHECK ((taper_curve = ANY (ARRAY['power_law'::text, 'exponential'::text]))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_half_life_check CHECK (((taper_half_life_days > (0)::double precision) AND (taper_half_life_days <= (3650)::double precision))),
     CONSTRAINT ck_popi_settings_popi_settings_taper_power_check CHECK (((taper_power_p > (0)::double precision) AND (taper_power_p <= (10)::double precision))),
@@ -10352,7 +10357,7 @@ CREATE TABLE public.upload_credit_grants (
     operator_proof text NOT NULL,
     granted_at timestamp with time zone NOT NULL,
     CONSTRAINT ck_upload_credit_grants_upload_credit_grants_granted_by_check CHECK ((length(TRIM(BOTH FROM granted_by)) > 0)),
-    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_operator_p_e099 CHECK ((operator_proof = ANY (ARRAY['verified'::text, 'missing'::text, 'invalid'::text, 'unavailable'::text]))),
+    CONSTRAINT ck_upload_credit_grants_upload_credit_grants_operator_p_e099 CHECK ((operator_proof = ANY (ARRAY['verified'::text, 'missing'::text, 'invalid'::text, 'unavailable'::text, 'automated_sla_policy'::text]))),
     CONSTRAINT ck_upload_credit_grants_upload_credit_grants_original_a_e176 CHECK ((original_amount_rao >= 0)),
     CONSTRAINT ck_upload_credit_grants_upload_credit_grants_reason_check CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
 );
@@ -17950,6 +17955,20 @@ CREATE INDEX unreleased_copy_signals_flagged_idx ON public.unreleased_copy_signa
 --
 
 CREATE INDEX upload_admission_expires_at_idx ON public.upload_admission_reservations USING btree (expires_at);
+
+
+--
+-- Name: upload_credit_grants_coldkey_granted_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_credit_grants_coldkey_granted_idx ON public.upload_credit_grants USING btree (miner_coldkey, granted_at);
+
+
+--
+-- Name: upload_credit_grants_granted_by_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_credit_grants_granted_by_at_idx ON public.upload_credit_grants USING btree (granted_by, granted_at);
 
 
 --

@@ -33,9 +33,12 @@ class UploadCreditGrantView(BaseModel):
     original_amount_rao: int
     reason: str
     granted_by: str
-    #: ``verified``: Backroom proved that ``granted_by`` made the request. Any
+    #: ``verified``: Backroom proved that ``granted_by`` made the request.
+    #: ``automated_sla_policy``: issued by the automated >SLA wait sweep. Any
     #: other value: the name is only what the request said.
-    operator_proof: Literal["verified", "missing", "invalid", "unavailable"]
+    operator_proof: Literal[
+        "verified", "missing", "invalid", "unavailable", "automated_sla_policy"
+    ]
     granted_at: datetime
     state: Literal["unspent", "spent", "expired"]
     expires_at: datetime

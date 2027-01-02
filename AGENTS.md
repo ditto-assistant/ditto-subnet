@@ -76,6 +76,34 @@ and `.claude/skills/<name>`.
 - Test-only changes must use the `chore(tests):` scope, for example
   `chore(tests): pin legacy confirmation regression`.
 
+## Merge queue
+
+- This repository uses Ditto Merge Queue (`.ditto/merge-queue.toml`) so PRs
+  squash-merge one at a time cleanly instead of racing manual merges (especially
+  around Platform DB migrations and `Release` runs).
+- Enqueue a ready PR by commenting `@ditto merge` on the PR or running
+  `heyditto merge add <pr>` (or `update_merge_queue` with `action: add`).
+- Leave the queue with `@ditto merge stop` or `heyditto merge leave <pr>`, and
+  inspect the line with `heyditto merge status [<pr>]`.
+- Use `urgent` to skip the 15-minute release batch window or `fixes-base` to
+  repair a held `main` branch. Do not race manual `gh pr merge` calls against
+  the queue unless an operator explicitly directs it.
+- `required_checks` in `.ditto/merge-queue.toml` must list only checks that run
+  unconditionally on every PR (skipped or missing checks never count as passed);
+  path-filtered component CI checks are still awaited while running.
+- Platform Alembic migrations under `apps/platform/alembic/versions` use
+  `[[merge_queue.sequence]]` with `format = "alembic"`. When multiple migration
+  PRs queue concurrently, the merge queue automatically reparents each queued
+  PR's `down_revision` onto the newly merged head on `main` and waits for
+  `Platform migration order` and `migration-order/merge-result` to pass before
+  merging.
+- GitHub branch ruleset prerequisite: repository `"update"` rulesets
+  (specifically `ditto-subnet main admin-only updates`, ID `23616518`) must
+  include `ditto-code` (`Integration 3889634`, `bypass_mode: "pull_request"`)
+  so GitHub does not reject merge queue merges with HTTP 405, while keeping
+  direct pushes blocked and all SOC 2, independent code review, and status-check
+  rulesets 100% enforced with zero bypass. See `docs/MONOREPO-RELEASES.md`.
+
 ## Forward-compatible JSON models
 
 - Pydantic wire models must ignore unknown JSON fields so rolling upgrades can

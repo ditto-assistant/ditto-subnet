@@ -1,0 +1,232 @@
+# The Ditto merge queue for ditto-assistant/ditto-subnet.
+# Kept in a separate file from .ditto/config.toml because older heyditto CLIs
+# reject a config.toml containing an unknown [merge_queue] table.
+# Keep all keys compatible with ditto-assistant/backend's deployed
+# pkg/services/mergequeue/config.go parser.
+[merge_queue]
+enabled = true
+method = "squash"
+
+# Only checks that run unconditionally on EVERY pull request belong here:
+# a skipped or missing check in required_checks does not count as passed.
+# `migration-order/merge-result` is already enforced by the GitHub branch
+# ruleset (`Platform migration order`), and path-filtered component CI checks
+# are awaited while running without being listed here.
+required_checks = [
+  "title",
+  "release-plan",
+  "validator-stack-runtime-e2e",
+  "lint-and-test / static",
+  "lint-and-test / tests (0)",
+  "lint-and-test / tests (1)",
+  "lint-and-test / tests (2)",
+]
+
+# Auto-reparent concurrent Platform Alembic migrations onto the latest head on
+# `main` when multiple migration PRs queue together, then wait for both the
+# workflow check and commit status to pass on the reparented head.
+[[merge_queue.sequence]]
+dir = "apps/platform/alembic/versions"
+format = "alembic"
+extension = ".py"
+checks = ["Platform migration order", "migration-order/merge-result"]
+
+# Every push to main (except semantic-release commits) runs Release ->
+# verify-source, which fails closed if any selected component's exact-source
+# gate fails. Watching it holds the queue immediately on a broken verifier
+# instead of waiting for the release job timeout.
+[[merge_queue.after]]
+name = "Release source verification"
+check = "verify-source"
+timeout_minutes = 60
+
+# Watch the semantic-release job for changes that select any released
+# component in .github/workflows/release.yml. Non-releasing conventional
+# commits (chore:, refactor:, docs:) still run and succeed in `release`
+# (with released=false), whereas downstream deploy jobs such as
+# `deploy_platform / deploy` are intentionally skipped on those commits and
+# must not be watched here because a skipped check never settles as passed.
+# ditto/tests/test_merge_queue_config.py keeps these paths aligned with
+# release/components.toml and .github/workflows/release.yml.
+[[merge_queue.after]]
+name = "Release"
+check = "release"
+timeout_minutes = 60
+paths = [
+  ".dockerignore",
+  ".github/workflows/cathedral-attestation-ci.yml",
+  ".github/workflows/coding-datagen-ci.yml",
+  ".github/workflows/cpm-scorer-ci.yml",
+  ".github/workflows/dittobench.yml",
+  ".github/workflows/edge-protocol-ci.yml",
+  ".github/workflows/platform-ci.yml",
+  ".github/workflows/pylon-epoch-schedule.yml",
+  ".github/workflows/release.yml",
+  "Dockerfile",
+  "Dockerfile.cpm-scorer-release",
+  "Dockerfile.generator-scorer-release",
+  "Dockerfile.pylon",
+  "Dockerfile.sandbox-docker",
+  "Dockerfile.screener-fleet-release",
+  "Dockerfile.stack-release",
+  "apps/backroom/**",
+  "apps/platform/**",
+  "!apps/platform/.agents/**",
+  "ditto/**",
+  "!ditto/tests/**",
+  "!ditto/treasury/**",
+  "docker-compose.yml",
+  "docker-compose.rootless-host.yml",
+  "infra/ansible/roles/cpm_scorer/**",
+  "infra/ansible/roles/generator_scorer/**",
+  "miners/.dockerignore",
+  "miners/dittobench-starter-kit/**",
+  "miners/dittobench-unified-starter-kit/**",
+  "packages/ditto-cathedral-attestation/**",
+  "packages/ditto-edge-protocol/**",
+  "packages/ditto-screening-protocol/**",
+  "packages/dittobench-coding-contract/**",
+  "pyproject.toml",
+  "release/components.toml",
+  "release/screener-fleet-builder.digest",
+  "research/dittobench-coding-datagen/**",
+  "research/dittobench-datagen/**",
+  "scripts/build-screener-fleet-release.py",
+  "scripts/build-stack-release.py",
+  "scripts/cpm-scorer-auto-update.sh",
+  "scripts/export-coding-executor-scorer-bundle.sh",
+  "scripts/generator-scorer-auto-update.sh",
+  "scripts/install-validator-rootless-docker.sh",
+  "scripts/install-validator-stack-auto-update.sh",
+  "scripts/package_canonical_starter_control.py",
+  "scripts/preflight-validator-rootless-host.sh",
+  "scripts/publish-compat-runtime-index.sh",
+  "scripts/release-plan.py",
+  "scripts/render-coding-executor-scorer-bundle.py",
+  "scripts/render-coding-executor-scorer-manifest.py",
+  "scripts/run-coding-executor-connectivity-canary.py",
+  "scripts/sandbox-docker-entrypoint.sh",
+  "scripts/sandbox-dockerd-wrapper.sh",
+  "scripts/screener-fleet-auto-update.sh",
+  "scripts/screener-fleet-drain.py",
+  "scripts/screener-fleet-release-hold.sh",
+  "scripts/test-coding-compiled-bootstrap.sh",
+  "scripts/test-coding-go-build.sh",
+  "scripts/test-coding-go-driver.sh",
+  "scripts/test-coding-node-confinement.sh",
+  "scripts/test-coding-node-driver.sh",
+  "scripts/test-coding-python-driver.sh",
+  "scripts/test-coding-rust-bridge.sh",
+  "scripts/test-coding-rust-driver.sh",
+  "scripts/test-pylon-epoch-schedule.sh",
+  "scripts/test-validator-embedding-gateway.sh",
+  "scripts/test-validator-stack-auto-update-e2e.sh",
+  "scripts/test-validator-stack-release-runtime.sh",
+  "scripts/validator-compose.sh",
+  "scripts/validator-rootless-egress-guard.sh",
+  "scripts/validator-stack-auto-update.sh",
+  "scripts/validator-stack-compose.sh",
+  "services/cpm-scorer/**",
+  "services/dittobench-api/**",
+  "!services/dittobench-api/docs/**",
+  "!services/dittobench-api/*.md",
+  "!services/dittobench-api/.gitignore",
+  "!services/dittobench-api/LICENSE",
+  "services/model-relay/**",
+  "services/pylon/**",
+  "services/screener-orchestrator/**",
+  "uv.lock",
+  "workers/screener/**",
+]
+
+# At most one release batch every 15 minutes (each batch stays open for 3
+# minutes so ready release PRs collapse into one Release run). Changes that do
+# not select a released component never wait for a batch.
+[merge_queue.batch]
+window_minutes = 15
+paths = [
+  ".dockerignore",
+  ".github/workflows/cathedral-attestation-ci.yml",
+  ".github/workflows/coding-datagen-ci.yml",
+  ".github/workflows/cpm-scorer-ci.yml",
+  ".github/workflows/dittobench.yml",
+  ".github/workflows/edge-protocol-ci.yml",
+  ".github/workflows/platform-ci.yml",
+  ".github/workflows/pylon-epoch-schedule.yml",
+  ".github/workflows/release.yml",
+  "Dockerfile",
+  "Dockerfile.cpm-scorer-release",
+  "Dockerfile.generator-scorer-release",
+  "Dockerfile.pylon",
+  "Dockerfile.sandbox-docker",
+  "Dockerfile.screener-fleet-release",
+  "Dockerfile.stack-release",
+  "apps/backroom/**",
+  "apps/platform/**",
+  "!apps/platform/.agents/**",
+  "ditto/**",
+  "!ditto/tests/**",
+  "!ditto/treasury/**",
+  "docker-compose.yml",
+  "docker-compose.rootless-host.yml",
+  "infra/ansible/roles/cpm_scorer/**",
+  "infra/ansible/roles/generator_scorer/**",
+  "miners/.dockerignore",
+  "miners/dittobench-starter-kit/**",
+  "miners/dittobench-unified-starter-kit/**",
+  "packages/ditto-cathedral-attestation/**",
+  "packages/ditto-edge-protocol/**",
+  "packages/ditto-screening-protocol/**",
+  "packages/dittobench-coding-contract/**",
+  "pyproject.toml",
+  "release/components.toml",
+  "release/screener-fleet-builder.digest",
+  "research/dittobench-coding-datagen/**",
+  "research/dittobench-datagen/**",
+  "scripts/build-screener-fleet-release.py",
+  "scripts/build-stack-release.py",
+  "scripts/cpm-scorer-auto-update.sh",
+  "scripts/export-coding-executor-scorer-bundle.sh",
+  "scripts/generator-scorer-auto-update.sh",
+  "scripts/install-validator-rootless-docker.sh",
+  "scripts/install-validator-stack-auto-update.sh",
+  "scripts/package_canonical_starter_control.py",
+  "scripts/preflight-validator-rootless-host.sh",
+  "scripts/publish-compat-runtime-index.sh",
+  "scripts/release-plan.py",
+  "scripts/render-coding-executor-scorer-bundle.py",
+  "scripts/render-coding-executor-scorer-manifest.py",
+  "scripts/run-coding-executor-connectivity-canary.py",
+  "scripts/sandbox-docker-entrypoint.sh",
+  "scripts/sandbox-dockerd-wrapper.sh",
+  "scripts/screener-fleet-auto-update.sh",
+  "scripts/screener-fleet-drain.py",
+  "scripts/screener-fleet-release-hold.sh",
+  "scripts/test-coding-compiled-bootstrap.sh",
+  "scripts/test-coding-go-build.sh",
+  "scripts/test-coding-go-driver.sh",
+  "scripts/test-coding-node-confinement.sh",
+  "scripts/test-coding-node-driver.sh",
+  "scripts/test-coding-python-driver.sh",
+  "scripts/test-coding-rust-bridge.sh",
+  "scripts/test-coding-rust-driver.sh",
+  "scripts/test-pylon-epoch-schedule.sh",
+  "scripts/test-validator-embedding-gateway.sh",
+  "scripts/test-validator-stack-auto-update-e2e.sh",
+  "scripts/test-validator-stack-release-runtime.sh",
+  "scripts/validator-compose.sh",
+  "scripts/validator-rootless-egress-guard.sh",
+  "scripts/validator-stack-auto-update.sh",
+  "scripts/validator-stack-compose.sh",
+  "services/cpm-scorer/**",
+  "services/dittobench-api/**",
+  "!services/dittobench-api/docs/**",
+  "!services/dittobench-api/*.md",
+  "!services/dittobench-api/.gitignore",
+  "!services/dittobench-api/LICENSE",
+  "services/model-relay/**",
+  "services/pylon/**",
+  "services/screener-orchestrator/**",
+  "uv.lock",
+  "workers/screener/**",
+]

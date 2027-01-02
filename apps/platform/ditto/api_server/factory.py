@@ -765,6 +765,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await popi_council_loop.start()
 
+            from ditto.api_server.sla_auto_credit_loop import SlaAutoCreditLoop
+
+            # Automated >SLA wait upload-credit sweep for council-accepted,
+            # unminted, undeclined paid agent submissions. Inert while
+            # popi_settings.sla_auto_credit_enabled is False (default).
+            sla_auto_credit_loop = SlaAutoCreditLoop(
+                session_maker=app.state.session_maker,
+            )
+            app.state.sla_auto_credit_loop = sla_auto_credit_loop
+            stack.push_async_callback(sla_auto_credit_loop.aclose)
+            if run_background_tasks:
+                await sla_auto_credit_loop.start()
+
             from ditto.api_server.popi_contribution_recheck import (
                 ContributionRecheckLoop,
             )

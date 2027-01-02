@@ -294,11 +294,20 @@ class TestTheRetestLaneActsOnTheRoster:
         from ditto.tests.validator.test_worker import _report  # noqa: PLC0415
 
         job = _retest_job().model_copy(
-            update={"deadline": datetime.now(UTC) + timedelta(seconds=0.2)}
+            update={"deadline": datetime.now(UTC) + timedelta(minutes=5)}
         )
         seed = job.confirmation_datasets[0].seed
-        monkeypatch.setattr(worker_module, "lease_budget_seconds", lambda *_a: 5.0)
-        monkeypatch.setattr(worker_module, "_SCORE_SUBMIT_GRACE_SECONDS", 0.2)
+        monkeypatch.setattr(worker_module, "lease_budget_seconds", lambda *_a: 30.0)
+        monkeypatch.setattr(worker_module, "_SCORE_SUBMIT_GRACE_SECONDS", 120.0)
+        real_timeout = asyncio.timeout
+        bounds: list[tuple[float | None, asyncio.Timeout]] = []
+
+        def record_timeout(delay: float | None) -> asyncio.Timeout:
+            bound = real_timeout(delay)
+            bounds.append((delay, bound))
+            return bound
+
+        monkeypatch.setattr(asyncio, "timeout", record_timeout)
         worker, platform, _ = _worker_with_scorer(
             AsyncMock(), heartbeat=_RosterHeartbeat().mock, jobs=[]
         )
@@ -308,6 +317,12 @@ class TestTheRetestLaneActsOnTheRoster:
         )
 
         async def never_resolves(*_args: object, **_kwargs: object) -> None:
+            delay, bound = bounds[-1]
+            # Confirm ``_submit_within_deadline_grace`` bounded the request by
+            # ``deadline + _SCORE_SUBMIT_GRACE_SECONDS`` before expiring it
+            # deterministically without waiting on wall-clock time.
+            assert delay is not None and delay > 300.0
+            bound.reschedule(asyncio.get_running_loop().time())
             await asyncio.sleep(3600)
 
         platform.submit_top5_confirmation_score = AsyncMock(side_effect=never_resolves)
@@ -663,15 +678,25 @@ class TestAnAcceptedScoreIsNotRevoked:
         """
         from ditto.tests.validator.test_worker import _job  # noqa: PLC0415
 
-        monkeypatch.setattr(worker_module, "lease_budget_seconds", lambda *_a: 0.1)
-        monkeypatch.setattr(worker_module, "_SCORE_SUBMIT_GRACE_SECONDS", 0.2)
+        monkeypatch.setattr(worker_module, "lease_budget_seconds", lambda *_a: 30.0)
+        monkeypatch.setattr(worker_module, "_SCORE_SUBMIT_GRACE_SECONDS", 120.0)
         job = _job(
             "5MinerA" + "x" * 41,
-            deadline=datetime.now(UTC) + timedelta(seconds=0.3),
+            deadline=datetime.now(UTC) + timedelta(minutes=5),
         )
         worker, platform, _ = _accepting_worker(upload=AsyncMock(), job=job)
 
         async def never_resolves(*_args: object, **_kwargs: object) -> None:
+            timeout = worker._slots["slot-0"].lease_timeout
+            assert timeout is not None
+            when = timeout.when()
+            assert when is not None
+            # Confirm ``_bound_submission_past_deadline`` extended the lease
+            # timeout past the 30 s lease budget into the post-deadline grace
+            # window, then fire the bound immediately without wall-clock races.
+            now_loop = asyncio.get_running_loop().time()
+            assert when > now_loop + 300.0
+            timeout.reschedule(now_loop)
             await asyncio.sleep(3600)
 
         platform.submit_score = AsyncMock(side_effect=never_resolves)

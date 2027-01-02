@@ -657,6 +657,9 @@ class PopiSettingsValues(BaseModel):
     disable_top5_confirmations: bool = False
     single_pass_generator_gate: bool = False
     council_loop_enabled: bool = True
+    sla_auto_credit_enabled: bool = False
+    sla_auto_credit_wait_hours: Annotated[int, Field(ge=1, le=720)] = 48
+    sla_auto_credit_daily_cap: Annotated[int, Field(ge=1, le=500)] = 25
     agent_stage1_quorum: Annotated[int, Field(ge=1, le=3)] = 3
     security_target_repos: list[_TargetRepo] = Field(
         default_factory=lambda: [MAC_RUNNER_SECURITY_TARGET_REPO],
@@ -1597,6 +1600,24 @@ class PopiCouncilLoopRuntime(BaseModel):
     backoff_count: int = 0
 
 
+class PopiSlaAutoCreditLoopRuntime(BaseModel):
+    """Health and last-tick observability for the automated SLA upload-credit loop."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    running: bool = False
+    enabled: bool = False
+    wait_hours: int = 48
+    daily_cap: int = 25
+    granted_last_24h: int = 0
+    interval_seconds: float = 300.0
+    last_tick_started_at: datetime | None = None
+    last_tick_finished_at: datetime | None = None
+    last_skip_reason: str | None = None
+    last_tick_counters: dict[str, int] = Field(default_factory=dict)
+    last_tick_error: str | None = None
+
+
 class PopiStatusResponse(BaseModel):
     """Unified Backroom MCP observability view for the PoPI migration."""
 
@@ -1630,6 +1651,7 @@ class PopiStatusResponse(BaseModel):
         default_factory=lambda: MAC_RUNNER_SECURITY_TRACK_POLICY
     )
     council_loop: PopiCouncilLoopRuntime | None = None
+    sla_auto_credit_loop: PopiSlaAutoCreditLoopRuntime | None = None
     # Result of checking the caller's Backroom operator proof on this read:
     # verified, missing, invalid or unavailable. PoPI writes use the same check.
     operator_proof: str | None = None

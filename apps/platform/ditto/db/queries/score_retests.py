@@ -421,14 +421,32 @@ async def _rollout_member_positions(
     return dict(rows.tuples().all())
 
 
+def _basis_allowed(
+    basis: Any,
+    *,
+    required_basis: str | None,
+    excluded_bases: Collection[str],
+) -> bool:
+    if required_basis is not None and basis != required_basis:
+        return False
+    return not (excluded_bases and basis in excluded_bases)
+
+
 def _queued_entries(
-    latest: dict[UUID, ScoreAuditEntry], *, required_basis: str | None
+    latest: dict[UUID, ScoreAuditEntry],
+    *,
+    required_basis: str | None,
+    excluded_bases: Collection[str] = (),
 ) -> list[ScoreAuditEntry]:
     return [
         entry
         for entry in latest.values()
         if entry.event == EVENT_SCORE_RETEST_QUEUED
-        and (required_basis is None or entry.payload.get("basis") == required_basis)
+        and _basis_allowed(
+            entry.payload.get("basis"),
+            required_basis=required_basis,
+            excluded_bases=excluded_bases,
+        )
     ]
 
 
@@ -476,6 +494,7 @@ async def _ordered_queued_retests(
     *,
     latest: dict[UUID, ScoreAuditEntry],
     required_basis: str | None,
+    excluded_bases: Collection[str] = (),
     blocking: dict[int, ActivationBlockingQuorum] | None = None,
 ) -> list[ScoreAuditEntry]:
     """Use one ordering contract for issuance and operator-visible positions.
@@ -483,7 +502,9 @@ async def _ordered_queued_retests(
     ``blocking`` (:func:`_rotation_blocking_quorums` of the same entries) is
     read when omitted; issuance passes the one it also defers against.
     """
-    queued = _queued_entries(latest, required_basis=required_basis)
+    queued = _queued_entries(
+        latest, required_basis=required_basis, excluded_bases=excluded_bases
+    )
     contract_versions = {
         int(entry.payload.get("bench_version", -1))
         for entry in queued
@@ -524,6 +545,7 @@ def retest_probe_may_enter_lock(
     latest: dict[UUID, ScoreAuditEntry],
     *,
     required_basis: str | None = None,
+    excluded_bases: Collection[str] = (),
     skip_agent_ids: Collection[UUID] = (),
 ) -> bool:
     """Whether an unlocked probe snapshot can enter the locked retest path.
@@ -531,16 +553,22 @@ def retest_probe_may_enter_lock(
     ``True`` when ``latest`` has any ``score_retest_requested`` entry (any
     basis, because ``_has_lapsed_replacement`` settles lapsed replacements from
     whichever lane polls first) or any non-skipped ``score_retest_queued``
-    entry matching ``required_basis``. Terminal entries (``score_invalidated``
-    and ``score_retest_released``) never enter the locked path.
+    entry matching ``required_basis`` and not in ``excluded_bases``. Terminal
+    entries (``score_invalidated`` and ``score_retest_released``) never enter
+    the locked path.
     """
     skip_set = frozenset(skip_agent_ids)
+    excluded_set = frozenset(excluded_bases)
     return any(
         entry.event == EVENT_SCORE_RETEST_REQUESTED
         or (
             entry.event == EVENT_SCORE_RETEST_QUEUED
             and agent_id not in skip_set
-            and (required_basis is None or entry.payload.get("basis") == required_basis)
+            and _basis_allowed(
+                entry.payload.get("basis"),
+                required_basis=required_basis,
+                excluded_bases=excluded_set,
+            )
         )
         for agent_id, entry in latest.items()
     )
@@ -723,6 +751,7 @@ async def adopt_stranded_score_retest(
     active_agent_ids: Collection[UUID] = (),
     require_screened_image: bool = False,
     required_basis: str | None = None,
+    excluded_bases: Collection[str] = (),
     prefetched_latest: dict[UUID, ScoreAuditEntry] | None = None,
 ) -> ValidatorTicket | None:
     """Adopt an already-issued unstarted re-test stranded on an ineligible slot.
@@ -738,9 +767,14 @@ async def adopt_stranded_score_retest(
             session, validator_hotkey=validator_hotkey
         )
     )
+    excluded_set = frozenset(excluded_bases)
     if not any(
         entry.event == EVENT_SCORE_RETEST_REQUESTED
-        and (required_basis is None or entry.payload.get("basis") == required_basis)
+        and _basis_allowed(
+            entry.payload.get("basis"),
+            required_basis=required_basis,
+            excluded_bases=excluded_set,
+        )
         for entry in probe.values()
     ):
         return None
@@ -768,7 +802,11 @@ async def adopt_stranded_score_retest(
         and ticket.purpose_revision > 0
         if (lifecycle := latest.get(ticket.agent_id)) is not None
         and lifecycle.event == EVENT_SCORE_RETEST_REQUESTED
-        and (required_basis is None or lifecycle.payload.get("basis") == required_basis)
+        and _basis_allowed(
+            lifecycle.payload.get("basis"),
+            required_basis=required_basis,
+            excluded_bases=excluded_set,
+        )
     ]
     return await _find_adoptable_retest(
         session,
@@ -796,6 +834,7 @@ async def activate_next_score_retest(
     validator_running_benchmark: bool = False,
     slot_id: str = "slot-0",
     required_basis: str | None = None,
+    excluded_bases: Collection[str] = (),
     allow_parallel_ordinary: bool = False,
     allow_parallel_contract_retests: bool = False,
     ttl: timedelta = REPLACEMENT_TICKET_TTL,
@@ -862,6 +901,7 @@ async def activate_next_score_retest(
         session, validator_hotkey=validator_hotkey, latest=probe
     )
     skip_set = frozenset(skip_agent_ids)
+    excluded_set = frozenset(excluded_bases)
     active_probe = {
         agent_id: entry
         for agent_id, entry in probe.items()
@@ -869,7 +909,11 @@ async def activate_next_score_retest(
             entry.event == EVENT_SCORE_RETEST_REQUESTED
             or (entry.event == EVENT_SCORE_RETEST_QUEUED and agent_id not in skip_set)
         )
-        and (required_basis is None or entry.payload.get("basis") == required_basis)
+        and _basis_allowed(
+            entry.payload.get("basis"),
+            required_basis=required_basis,
+            excluded_bases=excluded_set,
+        )
     }
     if not active_probe and not lapsed:
         return None
@@ -924,7 +968,11 @@ async def activate_next_score_retest(
         and ticket.purpose_revision > 0
         if (lifecycle := latest.get(ticket.agent_id)) is not None
         and lifecycle.event == EVENT_SCORE_RETEST_REQUESTED
-        and (required_basis is None or lifecycle.payload.get("basis") == required_basis)
+        and _basis_allowed(
+            lifecycle.payload.get("basis"),
+            required_basis=required_basis,
+            excluded_bases=excluded_set,
+        )
     ]
     issued = next(
         (ticket for ticket in issued_retests if ticket.slot_id == slot_id), None
@@ -1016,12 +1064,16 @@ async def activate_next_score_retest(
             return None
 
     blocking = await _rotation_blocking_quorums(
-        session, _queued_entries(latest, required_basis=required_basis)
+        session,
+        _queued_entries(
+            latest, required_basis=required_basis, excluded_bases=excluded_set
+        ),
     )
     queued = await _ordered_queued_retests(
         session,
         latest=latest,
         required_basis=required_basis,
+        excluded_bases=excluded_set,
         blocking=blocking,
     )
     # Per open-rollout version: may this validator lease a blocking member's
