@@ -261,6 +261,13 @@ DOCS_PAGES: tuple[tuple[str, str, str, str], ...] = (
         "Validators, CLI and public API · Ditto SN118 docs",
         "Validator and miner guides, CLI commands, and the public SN118 API endpoints.",
     ),
+    (
+        "/docs/buy-and-stake",
+        "docs",
+        "Buy and stake SN118 · Ditto SN118 docs",
+        "What $DITTO pays for, how to stake TAO into subnet 118, and what you "
+        "risk. You don't need $DITTO to use Ditto.",
+    ),
 )
 CRAWLABLE_PAGES += DOCS_PAGES
 
