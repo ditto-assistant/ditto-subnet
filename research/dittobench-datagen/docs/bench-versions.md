@@ -1910,7 +1910,7 @@ v21 is generatable but not scored. It keeps v20's run size and gives 40 of the
 ones people send Ditto. See [bench-v21-everyday-use.md](bench-v21-everyday-use.md)
 for the design, the pinned vector and what must happen before activation.
 
-## Generator PoBI Semantic Versioning (`20.1.0`)
+## Generator PoBI Semantic Versioning (`20.2.0`)
 
 Generator PoBI (Proof of Benchmark Improvement) releases of
 `dittobench-datagen` track a dedicated `MAJOR.MINOR.PATCH` semantic version in
@@ -1922,8 +1922,52 @@ the immutable integer `bench_version` wire contracts (`v2..v20`) and
 | Bump | Example | PoBI Tier | Scope & Leaderboard Impact |
 | --- | --- | --- | --- |
 | `PATCH` (`x.y.z`) | `20.0.1` | `T1` | Bug, verifier, or realism fixes within the current benchmark. Zero leaderboard reset; immutable `v2..vN` known vectors stay byte-identical. |
-| `MINOR` (`x.y.0`) | `20.1.0` | `T2` | Reusable new failure-mode or simulator family ported from a council-accepted miner submission; additive within the active integer `bench_version`, zero leaderboard reset, immutable `v2..vN` known vectors stay byte-identical. |
+| `MINOR` (`x.y.0`) | `20.2.0` | `T2` | Reusable new failure-mode or simulator family ported from council-accepted miner submissions; additive within the active integer `bench_version`, zero leaderboard reset, immutable `v2..vN` known vectors stay byte-identical. |
 | `MAJOR` (`x.0.0`) | `21.0.0` | `T3` | Structural benchmark paradigm shift introducing a new immutable integer `bench_version` contract. |
+
+### `20.2.0` — `challenge/pobipack` (8 Credited PoBI Difficulty-Scaling Families)
+
+`20.2.0` integrates all 8 credited Generator PoBI difficulty-scaling mechanisms
+into the zero-external-dependency Go package `challenge/pobipack` with every
+council porting caveat resolved, while leaving all frozen historical contracts
+(`v2..v20` and staged `v21`), grading policies, and
+`protocol.CurrentBenchVersion` byte-for-byte unchanged:
+
+1. **`counterfactual-daily-aggregation-argmax`**: Multi-date temporal fan-out
+   (5 dates/pursuit), anonymous same-day follow-ups, and envelope-invariant
+   short/long numerical scheduling (`>= 26%` winner margin), updated with
+   full-year Jan–Dec dates, varied natural duration formats, conversational
+   replies, varied questions, and runner-up opener evidence citations.
+2. **`retroactive-errata-propagation-ledger`**: Non-monotonic retroactive
+   belief revision (`NewValue`, `NewSubject`, `Void`, plus ~25% negative-control
+   no-effect errata) propagating through 1–2 snapshot joins, verified by 3
+   misreading oracles + LOO replay + own-journal rival `dump_guard`.
+3. **`implicit-container-state-propagation`**: Unnamed bulk container transfers
+   (`Pour`, `Trade`, `Shift`) with temporal edge-aliasing, gated by 4 formal
+   slip oracles + exact LOO minimal chains + compositional phrasing +
+   intra-tale rival `dump_guard`.
+4. **`conditional-fallback-preference-resolution`**: Short-circuit conditional
+   fallback preference waterfalls (`if`/`unless`, priority reversals across all
+   three outcomes eliminating the ~14% swap leak, human-only proxies/chatter),
+   gated by 6 shortcut-reading oracles + minimal proof sufficiency.
+5. **`multi-hop-relational-chain-and-deep-padding`**: Parameterized 2-to-8-hop
+   possessive relational chains with cycle/word-overlap prevention, gender
+   partitioning, substring-disjoint pools, penultimate-hop near-miss
+   distractors, deterministic largest-remainder `PlanCounts`, and
+   decoupled-RNG deep-history padding (`ApplyDeepPadding` up to ~1,990 turns).
+6. **`ordered-list-cross-record-state-joins`**: Ordered sign-up rosters with
+   deletion-driven rank shifting across varied offsets (`0`, `1`, `2`),
+   indirect removal pointers, bidirectional cross-record joins, inert decoys,
+   and unified `RosterProve` single-slip rivals.
+7. **`inverse-cooccupancy-set-closure-join`**: Forward-then-inverse
+   co-occupancy join asking both final room and sole companion via independent
+   unnamed-move trails and source-free departures, live-gated during generation
+   against all 8 shortcut-reading oracles with history-aware `dump_guard`.
+8. **`buried-aside-adversarial-retrieval`**: Buried-aside synthesis inside
+   15–20-sentence multi-update diary turns generalized across 4 personal-memory
+   domains, with unrestricted uniform interior placement (no 450-char cutoff),
+   syntactic key shifts, layered lexical echoes, balanced 2D composite keys,
+   and bitset-backed stratified sibling-key dump guards.
 
 ### `20.1.0` — `challenge/temporalpack` (Terry v8 / `waymark` port)
 

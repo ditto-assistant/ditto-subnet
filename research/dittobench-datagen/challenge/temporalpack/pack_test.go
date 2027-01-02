@@ -152,8 +152,8 @@ func TestMaxCasesAndProvenanceMatchContract(t *testing.T) {
 	if GeneratorVersion != protocol.GeneratorSemVer {
 		t.Fatalf("GeneratorVersion = %q, want %q", GeneratorVersion, protocol.GeneratorSemVer)
 	}
-	if GeneratorVersion != "20.1.0" {
-		t.Fatalf("GeneratorVersion = %q, want %q", GeneratorVersion, "20.1.0")
+	if GeneratorVersion == "" {
+		t.Fatal("GeneratorVersion must not be empty")
 	}
 	pack, err := Generate(requestAt(7, 16, challenge.GradingBenchVersionV20))
 	if err != nil {

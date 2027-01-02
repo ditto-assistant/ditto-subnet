@@ -155,8 +155,8 @@ func TestGeneratorSemVer(t *testing.T) {
 	if !generatorSemVerPattern.MatchString(GeneratorSemVer) {
 		t.Fatalf("GeneratorSemVer = %q, must match %s", GeneratorSemVer, generatorSemVerPattern)
 	}
-	if GeneratorSemVer != "20.1.0" {
-		t.Fatalf("GeneratorSemVer = %q, want %q", GeneratorSemVer, "20.1.0")
+	if GeneratorSemVer != "20.2.0" {
+		t.Fatalf("GeneratorSemVer = %q, want %q", GeneratorSemVer, "20.2.0")
 	}
 	parts := strings.Split(GeneratorSemVer, ".")
 	major, err := strconv.Atoi(parts[0])

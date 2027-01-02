@@ -2,6 +2,75 @@
 
 <!-- version list -->
 
+## v20.2.0 (2027-01-01)
+
+Second Generator PoBI `MINOR` release (`protocol.GeneratorSemVer = "20.2.0"`),
+integrating all 8 credited T1 Generator PoBI difficulty-scaling mechanisms into
+a new zero-external-dependency Go package (`challenge/pobipack`) with all
+council review porting fixes applied. Zero leaderboard reset; all frozen
+historical bench contracts (`v2..v20` and staged `v21`) remain byte-for-byte
+identical.
+
+### Features
+
+- **pobipack**: Add `challenge/pobipack` integrating 8 deterministic ChaCha8
+  challenge-pack generator families (`Generate`, `GenerateFamily`,
+  `GenerateWithConfig`, `ApplyDeepPadding`), compatible with
+  `challenge.ValidateGenerated` through `challenge.GradingBenchVersionV20` and
+  `challenge.ValidateV20SeedSensitivity`:
+  1. `counterfactual-daily-aggregation-argmax`: multi-date temporal fan-out
+     (5 candidate dates/pursuit), anonymous same-day follow-ups, and
+     counterfactual envelope-invariant numerical scheduling (`>= 26%` winner
+     margin). Council fixes: full-year Jan–Dec dates (no Jan–Sep skew), varied
+     natural duration formats, conversational replies (no `"Filed."` stubs),
+     varied question phrasings, and runner-up opener evidence citations.
+  2. `retroactive-errata-propagation-ledger`: non-monotonic retroactive belief
+     revision (`NewValue`, `NewSubject`, `Void`) propagating through 1–2
+     point-in-time snapshot joins, verified by 3 misreading oracles plus
+     leave-one-out replay. Council fixes: ~25% negative-control / no-effect
+     errata cases, compositional 8-scene phrasing, and own-journal rival
+     priority in `dump_guard`.
+  3. `implicit-container-state-propagation`: unnamed bulk container transfers
+     (`Pour`, `Trade`, `Shift`) with time-bounded membership and container
+     reuse, gated by 4 formal slip oracles plus exact LOO minimal-chain
+     ablation. Council fixes: compositional phrasing across 6 everyday
+     settings and intra-tale rival `dump_guard` prioritization.
+  4. `conditional-fallback-preference-resolution`: short-circuit conditional
+     fallback preference waterfalls (`if`/`unless`, priority reversals,
+     third-person proxies), gated by 6 shortcut-reading oracles and minimal
+     proof sufficiency. Council fixes: priority reversals occur across all
+     three outcomes (removing the ~14% swap answer leak), human-only relays
+     and acquaintances in chatter (no pet/infant proxies or estranged owners),
+     and 36+ expanded topics.
+  5. `multi-hop-relational-chain-and-deep-padding`: parameterized 2-to-8-hop
+     possessive relational chains with cycle/word-overlap prevention, gender
+     partitioning, substring-disjoint pools, penultimate-hop near-miss
+     distractors, deterministic largest-remainder `PlanCounts`, and
+     decoupled-RNG deep-history padding (`ApplyDeepPadding` up to ~1,990 turns
+     with zero perturbation to cases or evidence).
+  6. `ordered-list-cross-record-state-joins`: ordered sign-up rosters with
+     deletion-driven ordinal shifting, indirect non-lexical removal pointers
+     (`ByName`, `ByNewest`, `ByEntryDay`, `ByJob`), bidirectional point-in-time
+     cross-record joins, inert look-alike decoys (`RefusedOffer`, `Enquiry`),
+     and unified `RosterProve` single-slip rivals. Council fixes: varied rank
+     offsets (`0`, `1`, `2`), compositional phrasing across 8 club scenes, and
+     v20 capitalization hygiene.
+  7. `inverse-cooccupancy-set-closure-join`: forward-then-inverse co-occupancy
+     join asking both final room and sole companion via independent unnamed-move
+     trails and source-free departures. Council fixes: live runtime gating
+     against all 8 shortcut-reading oracles during generation and history-aware
+     `dump_guard` (unvisited places + unmet guests).
+  8. `buried-aside-adversarial-retrieval`: buried-aside synthesis inside
+     15-to-20-sentence multi-update diary turns with syntactic key shifts,
+     layered lexical-echo interference, balanced 2D composite keys, and
+     bitset-backed stratified sibling-key dump guards. Council fixes:
+     generalized across 4 personal-memory domains (`home-storage`,
+     `community-library`, `travel-packing`, `pantry-garden`), removed hardcoded
+     450-char `KeyEndMax` cutoff (uniform interior placement across all
+     interior sentences), and removed oracle-stopword hacks.
+- **protocol, challenge**: Bump `protocol.GeneratorSemVer` (and re-exported
+  `challenge.GeneratorSemVer`) from `"20.1.0"` to `"20.2.0"`.
+
 ## v20.1.0 (2026-12-23)
 
 First Generator PoBI `MINOR` (`T2`) release. Under the Generator PoBI Semantic
