@@ -97,14 +97,19 @@ type relayHealthSnapshot struct {
 	// FrontierOracleRun marks a broker session an oracle-mode run bound on the
 	// pinned frontier oracle route (claimRunForMode). It is never read from a
 	// relay's JSON: only this process's broker can set it.
-	FrontierOracleRun bool   `json:"-"`
-	UsageAvailable    uint64 `json:"usage_available"`
-	UsageUnavailable  uint64 `json:"usage_unavailable"`
-	PromptTokens      uint64 `json:"prompt_tokens"`
-	PromptBytes       uint64 `json:"prompt_bytes"`
-	CompletionTokens  uint64 `json:"completion_tokens"`
-	ProviderLatencyMs uint64 `json:"provider_latency_ms"`
-	TTFTStatus        string `json:"ttft_status"`
+	FrontierOracleRun bool `json:"-"`
+	// PricedUsage is captured atomically under session.mu alongside the
+	// settled token counters in broker.snapshot, so scored pricing combines
+	// wholeRun with cancelled/in-flight bounds from the exact same instant and
+	// a chat call settling right after the snapshot cannot fall between reads.
+	PricedUsage       *brokerPricedUsage `json:"-"`
+	UsageAvailable    uint64             `json:"usage_available"`
+	UsageUnavailable  uint64             `json:"usage_unavailable"`
+	PromptTokens      uint64             `json:"prompt_tokens"`
+	PromptBytes       uint64             `json:"prompt_bytes"`
+	CompletionTokens  uint64             `json:"completion_tokens"`
+	ProviderLatencyMs uint64             `json:"provider_latency_ms"`
+	TTFTStatus        string             `json:"ttft_status"`
 }
 
 // relayExecutionSummary is the run's delivery ledger. It is embedded in the

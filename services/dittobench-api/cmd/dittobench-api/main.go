@@ -2677,10 +2677,12 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	// same artifact another lease.
 	var tokenUsage protocol.TokenUsage
 	var wholeRunUsage *protocol.TokenUsage
+	var wholeRunPriced *brokerPricedUsage
 	var relayExecution relayExecutionSummary
 	if scope == scorer.ScopeScored {
+		var wholeEnd relayHealthSnapshot
 		var ok bool
-		tokenUsage, relayExecution, ok = s.relayRunResult(
+		tokenUsage, relayExecution, wholeEnd, ok = s.relayRunInterval(
 			ctx,
 			runID,
 			relayStart,
@@ -2706,9 +2708,12 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			return
 		}
 		// Bench >= 16 prices the WHOLE run (v16_priced_cost.go): keep the
-		// whole-run interval before a dueling run narrows the record below.
+		// whole-run interval before a dueling run narrows the record below,
+		// along with the broker priced-usage snapshot captured under the same
+		// session.mu lock as wholeEnd.
 		wholeRun := tokenUsage
 		wholeRunUsage = &wholeRun
+		wholeRunPriced = pricedUsageSince(relayStart.PricedUsage, wholeEnd.PricedUsage)
 		// The whole-run interval decided relay health and complete accounting
 		// above. A dueling run's accounting record, transcript relay summary
 		// and signed model-use evidence describe the datagen half only.
@@ -2747,7 +2752,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	//
 	// Bench >= 16 also prices the whole run (v16_priced_cost.go) and carries
 	// the applied cost factor in that same composite gate.
-	pricedCost := s.v16PricedCostFor(req.BenchVersion, v16PricedCostPosture, wholeRunUsage, inferenceSessionID, len(perCase)+len(sliceResult.rows))
+	pricedCost := s.v16PricedCostForSnapshot(req.BenchVersion, v16PricedCostPosture, wholeRunUsage, wholeRunPriced, inferenceSessionID, len(perCase)+len(sliceResult.rows))
 	// SN-500 step 2: the run's own P95 harness memory, mapped to a factor in
 	// the same composite gate. The sampler still runs (Stop is deferred), so
 	// this reads the whole scored run.
