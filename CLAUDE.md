@@ -90,6 +90,15 @@ API changes affect Backroom; dashboard-only changes do not. Application deploys
 may follow releases automatically. Enqueue ready PRs through Ditto Merge Queue
 (`.ditto/merge-queue.toml`) with `@ditto merge` or `heyditto merge add <pr>`
 instead of racing manual merges against Platform migrations or `Release` runs.
+`required_checks` covers only unconditional PR checks, and `[[merge_queue.sequence]]`
+(`format = "alembic"` on `apps/platform/alembic/versions`) automatically
+reparents concurrent Platform migration PRs onto the latest head on `main` and
+waits for `Platform migration order` and `migration-order/merge-result`. Keep
+`ditto-code` (`Integration 3889634`, `bypass_mode: "pull_request"`) on the
+`ditto-subnet main admin-only updates` ruleset (ID `23616518`) so merge queue
+merges are not rejected with HTTP 405 while direct pushes stay blocked and SOC 2,
+review, and status-check rulesets stay strictly enforced (see
+`docs/MONOREPO-RELEASES.md`).
 The preview workflow (`ditto.preview`) does not publish releases or `compat-2`;
 ordinary merged package changes still use the release graph. Infrastructure
 always uses protected Terraform plan/apply. Verify source, CI, merge, release,

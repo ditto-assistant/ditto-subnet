@@ -19,13 +19,16 @@ RELEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 ROOT_VERIFY_PATH = ROOT / ".github" / "workflows" / "root-verify.yml"
 CONVENTIONAL_PR_PATH = ROOT / ".github" / "workflows" / "conventional-pr.yml"
+PLATFORM_MIGRATION_ORDER_PATH = (
+    ROOT / ".github" / "workflows" / "platform-migration-order.yml"
+)
 COMPONENTS_PATH = ROOT / "release" / "components.toml"
 
 # Mirror of ditto-assistant/backend pkg/services/mergequeue/config.go.
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_STEPS = 10
 ALLOWED_METHODS = frozenset({"squash", "merge", "rebase"})
-ALLOWED_SEQUENCE_FORMATS = frozenset({"timestamp", "integer"})
+ALLOWED_SEQUENCE_FORMATS = frozenset({"timestamp", "integer", "alembic"})
 ALLOWED_ON_FAILURE = frozenset({"hold", "notify"})
 ALLOWED_MERGE_QUEUE_KEYS = frozenset(
     {
@@ -146,6 +149,15 @@ def test_merge_queue_schema_matches_deployed_backend_parser() -> None:
         assert cleaned not in seen_dirs
         seen_dirs.add(cleaned)
         assert seq.get("format", "timestamp") in ALLOWED_SEQUENCE_FORMATS
+        if "extension" in seq:
+            assert isinstance(seq["extension"], str)
+            assert seq["extension"].startswith(".") and len(seq["extension"]) > 1
+        if "checks" in seq:
+            assert isinstance(seq["checks"], list)
+            assert all(isinstance(c, str) and c for c in seq["checks"])
+        if "exceptions" in seq:
+            assert isinstance(seq["exceptions"], list)
+            assert all(isinstance(e, str) and e for e in seq["exceptions"])
 
     for phase in ("before", "after"):
         steps = cfg.get(phase, [])
@@ -207,6 +219,30 @@ def test_required_checks_run_unconditionally_on_every_pr() -> None:
         *(f"lint-and-test / tests ({shard})" for shard in shards),
     ]
     assert required == expected_required
+
+
+def test_alembic_sequence_matches_platform_migration_workflow() -> None:
+    cfg = _load_merge_queue()
+    sequences = cfg.get("sequence", [])
+    assert sequences == [
+        {
+            "dir": "apps/platform/alembic/versions",
+            "format": "alembic",
+            "extension": ".py",
+            "checks": ["Platform migration order", "migration-order/merge-result"],
+        }
+    ]
+
+    seq = sequences[0]
+    migrations_dir = ROOT / seq["dir"]
+    assert migrations_dir.is_dir()
+    assert any(migrations_dir.glob(f"*{seq['extension']}"))
+
+    workflow_text = PLATFORM_MIGRATION_ORDER_PATH.read_text(encoding="utf-8")
+    workflow = yaml.load(workflow_text, Loader=yaml.BaseLoader)
+    job_name = workflow["jobs"]["migration-order"]["name"]
+    assert job_name == seq["checks"][0]
+    assert f'context="{seq["checks"][1]}"' in workflow_text
 
 
 def test_after_checks_and_release_paths_match_release_workflow_and_graph() -> None:
