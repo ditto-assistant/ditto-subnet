@@ -75,6 +75,7 @@ from ditto.api_models.popi import (
     PopiSettingsUpdate,
     PopiSettingsValues,
     PopiSettingsView,
+    PopiSlaAutoCreditLoopRuntime,
     PopiStatusResponse,
     PopiTrack,
     PopiTrackInstruction,
@@ -684,6 +685,9 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         disable_top5_confirmations=row.disable_top5_confirmations,
         single_pass_generator_gate=row.single_pass_generator_gate,
         council_loop_enabled=bool(row.council_loop_enabled),
+        sla_auto_credit_enabled=bool(row.sla_auto_credit_enabled),
+        sla_auto_credit_wait_hours=int(row.sla_auto_credit_wait_hours),
+        sla_auto_credit_daily_cap=int(row.sla_auto_credit_daily_cap),
         agent_stage1_quorum=row.agent_stage1_quorum,
         security_target_repos=repos,
         track_instructions=_parse_track_instructions_json(row.track_instructions),
@@ -827,6 +831,17 @@ async def apply_settings(
     if "impact_thresholds" not in s.model_fields_set:
         # A client that predates the impact rule must not reset its thresholds.
         s = s.model_copy(update={"impact_thresholds": before_values.impact_thresholds})
+    sla_preserved: dict[str, object] = {}
+    for field_name in (
+        "sla_auto_credit_enabled",
+        "sla_auto_credit_wait_hours",
+        "sla_auto_credit_daily_cap",
+    ):
+        if field_name not in s.model_fields_set:
+            sla_preserved[field_name] = getattr(before_values, field_name)
+    if sla_preserved:
+        # A client that predates the SLA auto-credit policy must not reset it.
+        s = s.model_copy(update=sla_preserved)
     s = _merge_contribution_settings(s, before_values, payload)
     if (
         s.mode != "enforce"
@@ -865,6 +880,9 @@ async def apply_settings(
     row.disable_top5_confirmations = s.disable_top5_confirmations
     row.single_pass_generator_gate = s.single_pass_generator_gate
     row.council_loop_enabled = s.council_loop_enabled
+    row.sla_auto_credit_enabled = s.sla_auto_credit_enabled
+    row.sla_auto_credit_wait_hours = s.sla_auto_credit_wait_hours
+    row.sla_auto_credit_daily_cap = s.sla_auto_credit_daily_cap
     row.agent_stage1_quorum = s.agent_stage1_quorum
     row.security_target_repos = list(s.security_target_repos)
     row.track_instructions = {
@@ -2231,6 +2249,7 @@ async def build_status(
     live_weights: Mapping[str, float] | None = None,
     as_of: datetime | None = None,
     council_loop: PopiCouncilLoopRuntime | None = None,
+    sla_auto_credit_loop: PopiSlaAutoCreditLoopRuntime | None = None,
 ) -> PopiStatusResponse:
     ts = as_of or datetime.now(UTC)
     values, row = await load_settings(session)
@@ -2355,6 +2374,7 @@ async def build_status(
         ],
         security_track_policy=build_security_track_policy(values),
         council_loop=council_loop,
+        sla_auto_credit_loop=sla_auto_credit_loop,
     )
 
 

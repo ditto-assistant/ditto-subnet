@@ -2158,12 +2158,24 @@ class UploadCreditGrant(Base):
             name="upload_credit_grants_granted_by_check",
         ),
         CheckConstraint(
-            "operator_proof IN ('verified', 'missing', 'invalid', 'unavailable')",
+            "operator_proof IN "
+            "('verified', 'missing', 'invalid', 'unavailable', "
+            "'automated_sla_policy')",
             name="upload_credit_grants_operator_proof_check",
         ),
         CheckConstraint(
             "original_amount_rao >= 0",
             name="upload_credit_grants_original_amount_rao_check",
+        ),
+        Index(
+            "upload_credit_grants_coldkey_granted_idx",
+            "miner_coldkey",
+            "granted_at",
+        ),
+        Index(
+            "upload_credit_grants_granted_by_at_idx",
+            "granted_by",
+            "granted_at",
         ),
     )
 
@@ -18701,6 +18713,15 @@ class PopiSettings(Base):
     council_loop_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
     )
+    sla_auto_credit_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    sla_auto_credit_wait_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=48, server_default=text("48")
+    )
+    sla_auto_credit_daily_cap: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=25, server_default=text("25")
+    )
     agent_stage1_quorum: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     security_target_repos: Mapped[list[str] | None] = mapped_column(
         JSONB, nullable=True, default=None
@@ -18718,6 +18739,17 @@ class PopiSettings(Base):
     updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "sla_auto_credit_wait_hours BETWEEN 1 AND 720",
+            name="popi_settings_sla_auto_credit_wait_hours_check",
+        ),
+        CheckConstraint(
+            "sla_auto_credit_daily_cap BETWEEN 1 AND 500",
+            name="popi_settings_sla_auto_credit_daily_cap_check",
+        ),
     )
 
 

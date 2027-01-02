@@ -46107,6 +46107,21 @@ export interface components {
              */
             single_pass_generator_gate: boolean;
             /**
+             * Sla Auto Credit Daily Cap
+             * @default 25
+             */
+            sla_auto_credit_daily_cap: number;
+            /**
+             * Sla Auto Credit Enabled
+             * @default false
+             */
+            sla_auto_credit_enabled: boolean;
+            /**
+             * Sla Auto Credit Wait Hours
+             * @default 48
+             */
+            sla_auto_credit_wait_hours: number;
+            /**
              * Taper Curve
              * @default power_law
              * @enum {string}
@@ -46150,6 +46165,54 @@ export interface components {
             updated_by?: string | null;
             /** Version */
             version: number;
+        };
+        /**
+         * PopiSlaAutoCreditLoopRuntime
+         * @description Health and last-tick observability for the automated SLA upload-credit loop.
+         */
+        PopiSlaAutoCreditLoopRuntime: {
+            /**
+             * Daily Cap
+             * @default 25
+             */
+            daily_cap: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Granted Last 24H
+             * @default 0
+             */
+            granted_last_24h: number;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Last Skip Reason */
+            last_skip_reason?: string | null;
+            /** Last Tick Counters */
+            last_tick_counters?: {
+                [key: string]: number;
+            };
+            /** Last Tick Error */
+            last_tick_error?: string | null;
+            /** Last Tick Finished At */
+            last_tick_finished_at?: string | null;
+            /** Last Tick Started At */
+            last_tick_started_at?: string | null;
+            /**
+             * Running
+             * @default false
+             */
+            running: boolean;
+            /**
+             * Wait Hours
+             * @default 48
+             */
+            wait_hours: number;
         };
         /**
          * PopiStatusResponse
@@ -46228,6 +46291,7 @@ export interface components {
             shadow_l1_distance: number;
             /** Shadow Vs Live Diff */
             shadow_vs_live_diff: components["schemas"]["PopiWeightDiffEntry"][];
+            sla_auto_credit_loop?: components["schemas"]["PopiSlaAutoCreditLoopRuntime"] | null;
             /** Top Miners */
             top_miners: components["schemas"]["PopiMinerWeightRow"][];
             /** Unverified Writes 7D */
@@ -61594,7 +61658,7 @@ export interface components {
              * Operator Proof
              * @enum {string}
              */
-            operator_proof: "verified" | "missing" | "invalid" | "unavailable";
+            operator_proof: "verified" | "missing" | "invalid" | "unavailable" | "automated_sla_policy";
             /**
              * Original Agent Id
              * Format: uuid

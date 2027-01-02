@@ -204,3 +204,23 @@ VALIDATOR_QUORUM_EXTREME_SPREAD = Counter(
     "ditto_validator_quorum_extreme_spread_total",
     "Quorum finalizations where max-minus-min composite spread met or exceeded 0.15.",
 )
+
+SLA_AUTO_CREDIT_SWEEP_RUNS = Counter(
+    "ditto_sla_auto_credit_sweep_runs_total",
+    "Automated SLA upload-credit sweeps, by outcome "
+    "(completed, disabled, busy, capped, error).",
+    ("outcome",),
+)
+SLA_AUTO_CREDIT_GRANTED = Counter(
+    "ditto_sla_auto_credit_granted_total",
+    "Upload credits issued by the automated >SLA wait policy.",
+)
+SLA_AUTO_CREDIT_SKIPPED = Counter(
+    "ditto_sla_auto_credit_skipped_total",
+    "Eligible SLA candidates skipped by a policy guard, by reason.",
+    ("reason",),
+)
+SLA_AUTO_CREDIT_SWEEP_DURATION_SECONDS = Histogram(
+    "ditto_sla_auto_credit_sweep_duration_seconds",
+    "Duration of automated SLA upload-credit sweep ticks.",
+)

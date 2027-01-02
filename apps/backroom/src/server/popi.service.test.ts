@@ -1131,6 +1131,29 @@ describe('popi.service', () => {
       }).success,
     ).toBe(true)
 
+    const partialSlaPatch = setPopiSettingsInputSchema.parse({
+      expectedVersion: 1,
+      settings: { council_loop_enabled: false },
+      reason: 'Ensure omitted SLA auto-credit fields stay undefined in partial patch',
+      confirmation: 'APPLY POPI ENFORCE',
+    })
+    expect(partialSlaPatch.settings.sla_auto_credit_enabled).toBeUndefined()
+    expect(partialSlaPatch.settings.sla_auto_credit_wait_hours).toBeUndefined()
+    expect(partialSlaPatch.settings.sla_auto_credit_daily_cap).toBeUndefined()
+
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 1,
+        settings: {
+          sla_auto_credit_enabled: true,
+          sla_auto_credit_wait_hours: 48,
+          sla_auto_credit_daily_cap: 25,
+        },
+        reason: 'Enable automated >48h SLA upload-credit policy',
+        confirmation: 'APPLY POPI ENFORCE',
+      }).success,
+    ).toBe(true)
+
     expect(
       setSn118InfraCostsInputSchema.safeParse({
         expectedRevision: 0,
