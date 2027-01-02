@@ -4877,6 +4877,9 @@ func (b *inferenceBroker) proxy(
 	session.mu.Lock()
 	if pendingChatBytes > 0 {
 		releaseChatPendingLocked(session, pendingChatBytes)
+		if !usageOK {
+			session.chatCancelledPromptTokens = satAddUint64(session.chatCancelledPromptTokens, pendingChatBytes)
+		}
 		pendingChatBytes = 0
 	}
 	session.successes++

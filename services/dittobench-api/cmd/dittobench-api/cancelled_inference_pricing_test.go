@@ -563,6 +563,53 @@ func TestV20NormalChatCompletionDoesNotDoubleCount(t *testing.T) {
 	}
 }
 
+// TestV20Uncancelled2xxWithoutUsageKeepsBound verifies proxy() end-to-end when
+// an uncancelled, readable non-empty 2xx chat response omits valid provider
+// usage: the pending byte bound is booked into the unsettled prompt-token bound
+// rather than dropped, while settled receipt counters stay receipt-only and
+// usageUnavailable still records the missing receipt.
+func TestV20Uncancelled2xxWithoutUsageKeepsBound(t *testing.T) {
+	var upstreamLen atomic.Uint64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamLen.Store(uint64(len(body)))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "ok without usage"}}},
+		})
+	}))
+	defer upstream.Close()
+
+	const sourceIP = "192.0.2.220"
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
+
+	rec := callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"200 without usage"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("uncancelled 200 without usage status = %d: %s", rec.Code, rec.Body.String())
+	}
+	wantBound := upstreamLen.Load()
+	if wantBound == 0 {
+		t.Fatal("expected non-empty upstream request body")
+	}
+	got, ok := broker.sessionPricedUsage(sessionID)
+	if !ok || got.chatPendingBytes != 0 || got.chatCancelledPromptTokens != wantBound ||
+		got.chatCancelledCompletionTokens != 0 || got.promptTokens != wantBound ||
+		got.completionTokens != 0 || got.usageUnavailable != 1 {
+		t.Fatalf("uncancelled 2xx without usage priced usage = %+v, want bound=%d usageUnavailable=1", got, wantBound)
+	}
+	snap, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Successes != 1 || snap.UsageUnavailable != 1 || snap.PromptTokens != 0 || snap.CompletionTokens != 0 {
+		t.Fatalf("snapshot = %+v, want 1 success, 1 usageUnavailable, 0 settled tokens", snap)
+	}
+	srv := &server{broker: broker}
+	practice := srv.v16PricedCostFor(protocol.BenchVersionV20, scoregates.PricedCostEnforce, nil, sessionID, 350)
+	if practice == nil || practice.PromptTokens != wantBound || practice.CompletionTokens != 0 {
+		t.Fatalf("practice priced_cost = %+v, want prompt=%d completion=0", practice, wantBound)
+	}
+}
+
 // TestV19FrozenContractUnchangedOnCancelledChatAndEmbedding verifies that
 // bench_version 19 (frozen) does NOT activate cancelled/in-flight chat or
 // embedding pricing bounds, while bench_version 20 does.
