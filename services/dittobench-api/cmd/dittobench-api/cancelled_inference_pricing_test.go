@@ -44,12 +44,12 @@ func callChatWithContext(
 	return rec
 }
 
-// TestV21CancelledChatChargesInFlightAndPostCancelBound verifies that on bench
-// v21+ a dispatched chat call is priced at its request-size upper bound while
+// TestV20CancelledChatChargesInFlightAndPostCancelBound verifies that on bench
+// v20+ a dispatched chat call is priced at its request-size upper bound while
 // in flight and keeps that bound when cancelled by the harness, feeding both
 // details.priced_cost and run_budget while leaving settled receipt counters
 // (4104 confirmation and broker.snapshot PromptTokens) strictly receipt-only.
-func TestV21CancelledChatChargesInFlightAndPostCancelBound(t *testing.T) {
+func TestV20CancelledChatChargesInFlightAndPostCancelBound(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var upstreamLen atomic.Uint64
@@ -66,7 +66,7 @@ func TestV21CancelledChatChargesInFlightAndPostCancelBound(t *testing.T) {
 	defer close(release)
 
 	const sourceIP = "192.0.2.210"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan *httptest.ResponseRecorder, 1)
@@ -137,19 +137,19 @@ func TestV21CancelledChatChargesInFlightAndPostCancelBound(t *testing.T) {
 		AccountingVersion: 2, Status: "complete", Requests: 2, Successes: 1, UsageAvailable: 1,
 		PromptTokens: 1000, CompletionTokens: 200, TotalTokens: 1200,
 	}
-	scored := srv.v16PricedCostFor(protocol.BenchVersionV21, scoregates.PricedCostEnforce, wholeRun, sessionID, 350)
+	scored := srv.v16PricedCostFor(protocol.BenchVersionV20, scoregates.PricedCostEnforce, wholeRun, sessionID, 350)
 	if scored == nil || scored.PromptTokens != 1000+wantBound || scored.CompletionTokens != 200 {
 		t.Fatalf("scored priced_cost = %+v, want prompt=%d completion=200", scored, 1000+wantBound)
 	}
-	practice := srv.v16PricedCostFor(protocol.BenchVersionV21, scoregates.PricedCostEnforce, nil, sessionID, 350)
+	practice := srv.v16PricedCostFor(protocol.BenchVersionV20, scoregates.PricedCostEnforce, nil, sessionID, 350)
 	if practice == nil || practice.PromptTokens != wantBound || practice.CompletionTokens != 0 {
 		t.Fatalf("practice priced_cost = %+v, want prompt=%d completion=0", practice, wantBound)
 	}
 }
 
-// TestV21CancelledChatOnTeardownKeepsBound verifies that run/session teardown
+// TestV20CancelledChatOnTeardownKeepsBound verifies that run/session teardown
 // cancelling an in-flight chat call keeps its request-size upper bound.
-func TestV21CancelledChatOnTeardownKeepsBound(t *testing.T) {
+func TestV20CancelledChatOnTeardownKeepsBound(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var upstreamLen atomic.Uint64
@@ -166,7 +166,7 @@ func TestV21CancelledChatOnTeardownKeepsBound(t *testing.T) {
 	defer close(release)
 
 	const sourceIP = "192.0.2.211"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -212,66 +212,128 @@ func (r *eofCancelReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestV21CancelledChatAfterResponseUsesExactUsage verifies end-to-end that if
+// TestV20CancelledChatAfterResponseUsesExactUsage verifies end-to-end that if
 // the relay response body with provider usage was completely read before
 // cancellation is observed, proxy() charges the exact prompt and completion
-// tokens instead of the request-size byte bound.
-func TestV21CancelledChatAfterResponseUsesExactUsage(t *testing.T) {
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":123,"completion_tokens":456}}`)
+// tokens instead of the request-size byte bound, and that scored wholeRun
+// (constructed via broker.snapshot + relayUsageSince) neither double-counts
+// nor drops those tokens.
+func TestV20CancelledChatAfterResponseUsesExactUsage(t *testing.T) {
+	var callNum atomic.Int32
+	enteredInFlight := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var inFlightLen atomic.Uint64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch callNum.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"normal"}}],"usage":{"prompt_tokens":500,"completion_tokens":100}}`)
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":123,"completion_tokens":456}}`)
+		default:
+			inFlightLen.Store(uint64(len(body)))
+			close(enteredInFlight)
+			select {
+			case <-r.Context().Done():
+			case <-releaseInFlight:
+			}
+		}
 	}))
 	defer upstream.Close()
+	defer close(releaseInFlight)
 
 	const sourceIP = "192.0.2.212"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	baseRT := broker.client.Transport
-	broker.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		resp, err := baseRT.RoundTrip(req)
-		if err != nil {
-			return nil, err
-		}
-		resp.Body = &eofCancelReadCloser{ReadCloser: resp.Body, onEOF: cancel}
-		return resp, nil
-	})
-
-	rec := callChatWithContext(ctx, broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"cancel right after response body arrives"}]}`)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("cancelled-after-response status = %d, want 409", rec.Code)
-	}
-
-	got, ok := broker.sessionPricedUsage(sessionID)
-	if !ok || got.chatPendingBytes != 0 || got.chatCancelledPromptTokens != 123 ||
-		got.chatCancelledCompletionTokens != 456 || got.promptTokens != 123 || got.completionTokens != 456 {
-		t.Fatalf("cancelled-after-response usage = %+v, want prompt=123 completion=456", got)
-	}
-	snap, err := broker.snapshot(sessionID)
+	startSnap, err := broker.snapshot(sessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.PromptTokens != 0 || snap.CompletionTokens != 0 || snap.CallerCancellations != 1 {
-		t.Fatalf("snapshot = %+v, want 0 settled tokens and 1 caller cancel", snap)
+
+	// Call 1: normal 200 completion (500 prompt, 100 completion).
+	rec1 := callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"normal call"}]}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("normal call status = %d, want 200", rec1.Code)
 	}
 
-	// Verify scored priced_cost folds both prompt and completion tokens in.
-	srv := &server{broker: broker}
-	wholeRun := &protocol.TokenUsage{
-		AccountingVersion: 2, Status: "complete", Requests: 2, Successes: 1, UsageAvailable: 1,
-		PromptTokens: 500, CompletionTokens: 100, TotalTokens: 600,
+	// Call 2: 200 with usage, cancelled right at EOF of response body read.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	baseRT := broker.client.Transport
+	broker.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, rtErr := baseRT.RoundTrip(req)
+		if rtErr != nil {
+			return nil, rtErr
+		}
+		if callNum.Load() == 2 {
+			resp.Body = &eofCancelReadCloser{ReadCloser: resp.Body, onEOF: cancel2}
+		}
+		return resp, nil
+	})
+	rec2 := callChatWithContext(ctx2, broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"cancel right after response body arrives"}]}`)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("cancelled-after-response status = %d, want 409", rec2.Code)
 	}
-	summary := srv.v16PricedCostFor(protocol.BenchVersionV21, scoregates.PricedCostEnforce, wholeRun, sessionID, 350)
-	if summary == nil || summary.PromptTokens != 623 || summary.CompletionTokens != 556 {
-		t.Fatalf("priced_cost = %+v, want prompt=623 completion=556", summary)
+
+	// Call 3: cancelled in flight before any response arrives (keeps byte bound).
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done3 <- callChatWithContext(ctx3, broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"cancelled in flight before response"}]}`)
+	}()
+	<-enteredInFlight
+	cancel3()
+	if rec3 := <-done3; rec3.Code != http.StatusConflict {
+		t.Fatalf("in-flight cancel status = %d, want 409", rec3.Code)
+	}
+	wantBound := inFlightLen.Load()
+
+	// Construct wholeRun via the exact scored production path (broker.snapshot
+	// + relayUsageSince): it carries ONLY call 1's settled 2xx receipt (500/100).
+	endSnap, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endSnap.PromptTokens != 500 || endSnap.CompletionTokens != 100 || endSnap.CallerCancellations != 2 {
+		t.Fatalf("end snapshot = %+v, want 500/100 settled tokens and 2 caller cancels", endSnap)
+	}
+	wholeRun, err := relayUsageSince(startSnap, endSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wholeRun.PromptTokens != 500 || wholeRun.CompletionTokens != 100 {
+		t.Fatalf("wholeRun = %+v, want strictly settled 500/100", wholeRun)
+	}
+
+	// sessionPricedUsage (used by run_budget and practice priced_cost) and
+	// scored v16PricedCostFor(..., &wholeRun, ...) agree identically:
+	// 500 (normal) + 123 (cancelled after 200 read) + wantBound (in-flight cancel),
+	// and 100 + 456 completion tokens, with zero double-counting.
+	wantPrompt := 500 + 123 + wantBound
+	wantCompletion := uint64(100 + 456)
+	sessionUsage, ok := broker.sessionPricedUsage(sessionID)
+	if !ok || sessionUsage.chatPendingBytes != 0 ||
+		sessionUsage.promptTokens != wantPrompt || sessionUsage.completionTokens != wantCompletion {
+		t.Fatalf("sessionPricedUsage = %+v, want prompt=%d completion=%d", sessionUsage, wantPrompt, wantCompletion)
+	}
+
+	srv := &server{broker: broker}
+	scored := srv.v16PricedCostFor(protocol.BenchVersionV20, scoregates.PricedCostEnforce, &wholeRun, sessionID, 350)
+	if scored == nil || scored.PromptTokens != wantPrompt || scored.CompletionTokens != wantCompletion {
+		t.Fatalf("scored priced_cost = %+v, want prompt=%d completion=%d", scored, wantPrompt, wantCompletion)
+	}
+	practice := srv.v16PricedCostFor(protocol.BenchVersionV20, scoregates.PricedCostEnforce, nil, sessionID, 350)
+	if practice == nil || practice.PromptTokens != wantPrompt || practice.CompletionTokens != wantCompletion {
+		t.Fatalf("practice priced_cost = %+v, want prompt=%d completion=%d", practice, wantPrompt, wantCompletion)
 	}
 }
 
-// TestV21ChatSettlementMatrix covers every non-success settlement outcome:
-// unreadable body, 2xx cancelled without usage, transport failure without
-// cancel, readable non-2xx without usage, and metered non-2xx with usage.
-func TestV21ChatSettlementMatrix(t *testing.T) {
+// TestV20ChatSettlementMatrix covers every non-success settlement outcome:
+// unreadable body, readable empty 2xx, 2xx without usage, transport failure
+// without cancel, readable non-2xx without usage, and metered non-2xx with usage.
+func TestV20ChatSettlementMatrix(t *testing.T) {
 	tests := []struct {
 		name           string
 		status         int
@@ -308,6 +370,14 @@ func TestV21ChatSettlementMatrix(t *testing.T) {
 			wantPrompt: 500,
 		},
 		{
+			name:       "readable empty 2xx keeps byte bound",
+			status:     http.StatusOK,
+			body:       nil,
+			unreadable: false,
+			cancelled:  false,
+			wantPrompt: 500,
+		},
+		{
 			name:           "cancelled after 2xx with usage charges exact tokens",
 			status:         http.StatusOK,
 			body:           []byte(`{"usage":{"prompt_tokens":80,"completion_tokens":40}}`),
@@ -326,6 +396,13 @@ func TestV21ChatSettlementMatrix(t *testing.T) {
 			name:       "readable non-2xx without usage is not charged",
 			status:     http.StatusBadGateway,
 			body:       []byte(`{"error":"upstream down"}`),
+			cancelled:  false,
+			wantPrompt: 0,
+		},
+		{
+			name:       "readable empty non-2xx is not charged",
+			status:     http.StatusBadGateway,
+			body:       nil,
 			cancelled:  false,
 			wantPrompt: 0,
 		},
@@ -361,10 +438,59 @@ func TestV21ChatSettlementMatrix(t *testing.T) {
 	}
 }
 
-// TestV21PreDispatchCancelAndTransportFailureNotCharged verifies that a chat
+// TestV20ReadableEmpty2xxChatKeepsBoundWhileTransportDropChargesZero exercises
+// proxy() end-to-end for a readable empty 200 response vs a transport failure
+// with no response.
+func TestV20ReadableEmpty2xxChatKeepsBoundWhileTransportDropChargesZero(t *testing.T) {
+	var mode atomic.Int32 // 0=empty-200, 1=transport-drop
+	var empty200Len atomic.Uint64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if mode.Load() == 0 {
+			empty200Len.Store(uint64(len(body)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+
+	const sourceIP = "192.0.2.218"
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
+
+	// 1. Readable empty 200 retains the request-size byte bound.
+	rec := callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"empty 200 response"}]}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("empty 200 status = %d, want 502", rec.Code)
+	}
+	wantBound := empty200Len.Load()
+	got, ok := broker.sessionPricedUsage(sessionID)
+	if !ok || got.chatPendingBytes != 0 || got.chatCancelledPromptTokens != wantBound || got.promptTokens != wantBound {
+		t.Fatalf("empty 200 priced usage = %+v, want bound=%d", got, wantBound)
+	}
+
+	// 2. Transport failure with no response adds 0.
+	mode.Store(1)
+	rec = callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"transport drop no response"}]}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("transport drop status = %d, want 502", rec.Code)
+	}
+	got, ok = broker.sessionPricedUsage(sessionID)
+	if !ok || got.chatPendingBytes != 0 || got.chatCancelledPromptTokens != wantBound || got.promptTokens != wantBound {
+		t.Fatalf("transport drop changed priced usage = %+v, want unchanged bound=%d", got, wantBound)
+	}
+}
+
+// TestV20PreDispatchCancelAndTransportFailureNotCharged verifies that a chat
 // request cancelled before upstream dispatch never reaches upstream and books
 // 0 tokens, and a transport failure with no response books 0 tokens.
-func TestV21PreDispatchCancelAndTransportFailureNotCharged(t *testing.T) {
+func TestV20PreDispatchCancelAndTransportFailureNotCharged(t *testing.T) {
 	var calls atomic.Int64
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -380,7 +506,7 @@ func TestV21PreDispatchCancelAndTransportFailureNotCharged(t *testing.T) {
 	defer upstream.Close()
 
 	const sourceIP = "192.0.2.213"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 
 	// 1. Pre-dispatch cancel: context already cancelled before handleChat runs.
 	preCtx, preCancel := context.WithCancel(context.Background())
@@ -411,10 +537,10 @@ func TestV21PreDispatchCancelAndTransportFailureNotCharged(t *testing.T) {
 	}
 }
 
-// TestV21NormalChatCompletionDoesNotDoubleCount verifies that a normal 2xx
+// TestV20NormalChatCompletionDoesNotDoubleCount verifies that a normal 2xx
 // chat completion releases its pending byte bound atomically and prices only
 // the settled provider tokens.
-func TestV21NormalChatCompletionDoesNotDoubleCount(t *testing.T) {
+func TestV20NormalChatCompletionDoesNotDoubleCount(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{"content": "ok"}}},
@@ -424,7 +550,7 @@ func TestV21NormalChatCompletionDoesNotDoubleCount(t *testing.T) {
 	defer upstream.Close()
 
 	const sourceIP = "192.0.2.214"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 
 	rec := callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"hello world"}]}`)
 	if rec.Code != http.StatusOK {
@@ -437,10 +563,10 @@ func TestV21NormalChatCompletionDoesNotDoubleCount(t *testing.T) {
 	}
 }
 
-// TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding verifies that
-// bench_version 20 (active/frozen) does NOT activate cancelled/in-flight chat
-// or embedding pricing bounds, preventing a mid-bench rescore.
-func TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
+// TestV19FrozenContractUnchangedOnCancelledChatAndEmbedding verifies that
+// bench_version 19 (frozen) does NOT activate cancelled/in-flight chat or
+// embedding pricing bounds, while bench_version 20 does.
+func TestV19FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
 	chatEntered := make(chan struct{})
 	embedEntered := make(chan struct{})
 	release := make(chan struct{})
@@ -460,7 +586,7 @@ func TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
 	defer close(release)
 
 	const sourceIP = "192.0.2.215"
-	broker, sessionID, runID := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
+	broker, sessionID, runID := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV19)
 	if !broker.beginEmbeddingPhase(sessionID, runID) {
 		t.Fatal("failed to begin embedding phase")
 	}
@@ -469,7 +595,7 @@ func TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
 	chatCtx, cancelChat := context.WithCancel(context.Background())
 	chatDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		chatDone <- callChatWithContext(chatCtx, broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"v20 frozen"}]}`)
+		chatDone <- callChatWithContext(chatCtx, broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"v19 frozen"}]}`)
 	}()
 	<-chatEntered
 	cancelChat()
@@ -479,7 +605,7 @@ func TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
 	embedDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		req := httptest.NewRequest(http.MethodPost, embeddingAPIPath,
-			bytes.NewBufferString(`{"model":"embeddinggemma","input":["v20 frozen embedding"]}`)).WithContext(embedCtx)
+			bytes.NewBufferString(`{"model":"embeddinggemma","input":["v19 frozen embedding"]}`)).WithContext(embedCtx)
 		req.RemoteAddr = sourceIP + ":4321"
 		rec := httptest.NewRecorder()
 		broker.handleEmbedding(rec, req)
@@ -492,14 +618,14 @@ func TestV20FrozenContractUnchangedOnCancelledChatAndEmbedding(t *testing.T) {
 	got, ok := broker.sessionPricedUsage(sessionID)
 	if !ok || got.promptTokens != 0 || got.completionTokens != 0 || got.embeddingTokens != 0 ||
 		got.chatPendingBytes != 0 || got.chatCancelledPromptTokens != 0 {
-		t.Fatalf("v20 frozen contract booked cancelled tokens: %+v", got)
+		t.Fatalf("v19 frozen contract booked cancelled tokens: %+v", got)
 	}
 }
 
-// TestV21RunBudgetStopsAdmittingAfterCancelledChatSpend verifies that a v21
+// TestV20RunBudgetStopsAdmittingAfterCancelledChatSpend verifies that a v20
 // harness cancelling large chat calls exhausts its per-run cost budget rather
 // than getting free unbudgeted inference.
-func TestV21RunBudgetStopsAdmittingAfterCancelledChatSpend(t *testing.T) {
+func TestV20RunBudgetStopsAdmittingAfterCancelledChatSpend(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -513,13 +639,13 @@ func TestV21RunBudgetStopsAdmittingAfterCancelledChatSpend(t *testing.T) {
 	defer close(release)
 
 	const sourceIP = "192.0.2.216"
-	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 	srv := &server{broker: broker}
-	// A 1-case v21 budget is ceil($0.50 / 350) = 1,428,572 nano-USD.
+	// A 1-case v20 budget is ceil($0.50 / 350) = 1,428,572 nano-USD.
 	// At 40 nano-USD / prompt token, 40,000 bytes = 1,600,000 nano-USD > budget.
-	budget := srv.newRunBudget(protocol.BenchVersionV21, sessionID, 1)
+	budget := srv.newRunBudget(protocol.BenchVersionV20, sessionID, 1)
 	if budget == nil {
-		t.Fatal("expected v21 run budget")
+		t.Fatal("expected v20 run budget")
 	}
 	if !budget.admit() {
 		t.Fatal("expected first case to be admitted before spend")
@@ -550,11 +676,11 @@ func TestV21RunBudgetStopsAdmittingAfterCancelledChatSpend(t *testing.T) {
 	}
 }
 
-// TestV21EmbeddingCancellationPricing distinguishes pre-dispatch queue cancels
+// TestV20EmbeddingCancellationPricing distinguishes pre-dispatch queue cancels
 // (uncharged), post-dispatch in-flight/cancelled calls (charged at serialized
 // request-size bound), transport failures (uncharged), and normal 2xx calls
 // (no double-count).
-func TestV21EmbeddingCancellationPricing(t *testing.T) {
+func TestV20EmbeddingCancellationPricing(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var upstreamLen atomic.Uint64
@@ -594,7 +720,7 @@ func TestV21EmbeddingCancellationPricing(t *testing.T) {
 	t.Cleanup(func() { v8EmbeddingSessionConcurrency = originalLane })
 
 	const sourceIP = "192.0.2.217"
-	broker, sessionID, runID := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV21)
+	broker, sessionID, runID := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
 	if !broker.beginEmbeddingPhase(sessionID, runID) {
 		t.Fatal("failed to begin embedding phase")
 	}
@@ -659,5 +785,104 @@ func TestV21EmbeddingCancellationPricing(t *testing.T) {
 	afterOK, _ := broker.sessionPricedUsage(sessionID)
 	if afterOK.embeddingTokens != wantBound+11 {
 		t.Fatalf("after normal 2xx embeddingTokens = %d, want %d", afterOK.embeddingTokens, wantBound+11)
+	}
+}
+
+type manualDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	err  atomic.Pointer[error]
+}
+
+func newManualDeadlineContext(parent context.Context) (*manualDeadlineContext, func()) {
+	c := &manualDeadlineContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+	return c, func() {
+		err := context.DeadlineExceeded
+		if c.err.CompareAndSwap(nil, &err) {
+			close(c.done)
+		}
+	}
+}
+
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+func (c *manualDeadlineContext) Err() error {
+	if ep := c.err.Load(); ep != nil {
+		return *ep
+	}
+	return c.Context.Err()
+}
+
+// TestV20EmbeddingDeadlineRetainsPendingBoundWhileStayingFailClosed verifies
+// that a post-dispatch context.DeadlineExceeded retains the serialized request
+// size bound in priced_cost / run_budget while still classifying as an
+// infrastructure failure (NOT a caller cancellation) via embeddingRequestCanceled.
+func TestV20EmbeddingDeadlineRetainsPendingBoundWhileStayingFailClosed(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var upstreamLen atomic.Uint64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamLen.Store(uint64(len(body)))
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	const sourceIP = "192.0.2.219"
+	broker, sessionID, runID := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
+	if !broker.beginEmbeddingPhase(sessionID, runID) {
+		t.Fatal("failed to begin embedding phase")
+	}
+	defer broker.endEmbeddingPhase(sessionID, runID)
+
+	ctx, expire := newManualDeadlineContext(context.Background())
+	defer expire()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, embeddingAPIPath,
+			bytes.NewBufferString(`{"model":"embeddinggemma","input":["deadline exceeded embedding payload"]}`)).WithContext(ctx)
+		req.RemoteAddr = sourceIP + ":4321"
+		rec := httptest.NewRecorder()
+		broker.handleEmbedding(rec, req)
+		done <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("embedding request did not reach upstream")
+	}
+	expire()
+
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("deadline embedding status = %d, want 502", rec.Code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadline embedding handler did not return")
+	}
+
+	wantBound := upstreamLen.Load()
+	if wantBound == 0 {
+		t.Fatal("expected non-empty upstream embedding payload")
+	}
+	got, ok := broker.sessionPricedUsage(sessionID)
+	if !ok || got.embeddingTokens != wantBound {
+		t.Fatalf("deadline embedding priced usage = %+v, want embeddingTokens=%d", got, wantBound)
+	}
+	// Cancellation attribution remains fail-closed: deadline is a failure, not callerCancels.
+	snap, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.CallerCancellations != 0 || snap.InfrastructureFailures != 1 {
+		t.Fatalf("deadline snapshot = %+v, want CallerCancellations=0 InfrastructureFailures=1", snap)
 	}
 }

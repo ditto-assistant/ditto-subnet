@@ -32,13 +32,13 @@ const v16PricedCostPostureEnv = "DITTOBENCH_V16_PRICED_COST_POSTURE"
 // not start in shadow).
 var v16PricedCostPosture = scoregates.ParsePricedCostPosture(os.Getenv(v16PricedCostPostureEnv))
 
-// v21CancelledInferencePricingFloor gates cancelled and in-flight chat and
-// embedding pricing bounds so frozen contracts (v2..v20) stay byte-identical
-// and never suffer a mid-bench rescore. Staged v21 inherits it automatically.
-const v21CancelledInferencePricingFloor = protocol.BenchVersionV21
+// v20CancelledInferencePricingFloor gates cancelled and in-flight chat and
+// embedding pricing bounds from active bench_version 20 onward, keeping frozen
+// contracts (v2..v19) byte-identical.
+const v20CancelledInferencePricingFloor = protocol.BenchVersionV20
 
 func usesCancelledInferencePricing(benchVersion int) bool {
-	return benchVersion >= v21CancelledInferencePricingFloor
+	return benchVersion >= v20CancelledInferencePricingFloor
 }
 
 func satAddUint64(a, b uint64) uint64 {
@@ -96,7 +96,7 @@ func settleChatPendingOnNonSuccessLocked(
 		}
 		return
 	}
-	if unreadable || cancelled {
+	if unreadable || cancelled || (status >= 200 && status < 300) {
 		session.chatCancelledPromptTokens = satAddUint64(session.chatCancelledPromptTokens, bound)
 	}
 }
@@ -158,10 +158,10 @@ func (b *inferenceBroker) sessionPricedUsage(id string) (brokerPricedUsage, bool
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	return brokerPricedUsage{
-		// Bench v21+: chat and embedding calls still in flight or cancelled /
+		// Bench v20+: chat and embedding calls still in flight or cancelled /
 		// unreadable after dispatch are priced at their settled usage (if
 		// received) or their request-size upper bound, matching the decision
-		// lane. Below v21 the extra counters stay zero.
+		// lane. Below v20 the extra counters stay zero.
 		promptTokens:                  satAddUint64(session.promptTokens, satAddUint64(session.chatCancelledPromptTokens, session.chatPendingBytes)),
 		completionTokens:              satAddUint64(session.completionTokens, session.chatCancelledCompletionTokens),
 		chatCancelledPromptTokens:     session.chatCancelledPromptTokens,
@@ -207,6 +207,12 @@ func (s *server) v16PricedCostFor(benchVersion int, posture scoregates.PricedCos
 		usage.PromptTokens = wholeRun.PromptTokens
 		usage.CompletionTokens = wholeRun.CompletionTokens
 		if haveSession {
+			// wholeRun is computed by relayRunInterval from broker.snapshot
+			// (session.promptTokens / session.completionTokens), which only
+			// counts calls that reached normal 2xx settlement in proxy().
+			// Cancelled/unreadable/non-2xx calls return before booking
+			// session.promptTokens, so chatCancelled* and chatPendingBytes are
+			// strictly disjoint from wholeRun and match sessionPricedUsage.
 			usage.PromptTokens = satAddUint64(
 				usage.PromptTokens,
 				satAddUint64(session.chatCancelledPromptTokens, session.chatPendingBytes),

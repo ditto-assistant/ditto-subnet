@@ -311,7 +311,7 @@ type brokerSession struct {
 	embeddingTokens     uint64
 	embeddingInputs     uint64
 	embeddingInputBytes uint64
-	// Bench v21 cancelled and in-flight inference pricing (PROTOCOL.md).
+	// Bench v20+ cancelled and in-flight inference pricing (PROTOCOL.md).
 	// Mirrors decisionPendingBytes on the chat and embedding lanes:
 	//   - chatPendingBytes / embeddingPendingBytes hold the request-size upper
 	//     bound of dispatched calls still in flight, priced immediately by
@@ -323,7 +323,7 @@ type brokerSession struct {
 	//     promptTokens / completionTokens / embeddingTokens so settled receipt
 	//     counters (4104 confirmation, v9AggregateModelTelemetry) stay strictly
 	//     receipt-only while priced_cost and run_budget charge the full spend.
-	// Remain zero below v21CancelledInferencePricingFloor so v2..v20 stay
+	// Remain zero below v20CancelledInferencePricingFloor so v2..v19 stay
 	// byte-identical.
 	chatPendingBytes              uint64
 	chatCancelledPromptTokens     uint64
@@ -4154,7 +4154,7 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 	if err != nil {
 		if pendingBytes > 0 {
 			session.mu.Lock()
-			settleEmbeddingPendingLocked(session, &pendingBytes, embeddingRequestCanceled(ctx), 0)
+			settleEmbeddingPendingLocked(session, &pendingBytes, ctx.Err() != nil, 0)
 			session.mu.Unlock()
 		}
 		// No response at all: transport/connection fault, the transient class.
@@ -4658,7 +4658,7 @@ func (b *inferenceBroker) proxy(
 		session.mu.Lock()
 		session.upstreamAttempts++
 		if usesCancelledInferencePricing(benchVersion) && !confirmationSession {
-			// Bench v21+: until the dispatched call settles, its request size
+			// Bench v20+: until the dispatched call settles, its request size
 			// stands in for its prompt tokens (an upper bound, mirroring
 			// decisionPendingBytes), so in-flight and cancelled calls are never
 			// free to priced_cost or run_budget.
