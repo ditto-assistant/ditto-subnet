@@ -933,3 +933,115 @@ func TestV20EmbeddingDeadlineRetainsPendingBoundWhileStayingFailClosed(t *testin
 		t.Fatalf("deadline snapshot = %+v, want CallerCancellations=0 InfrastructureFailures=1", snap)
 	}
 }
+
+// TestV20ScoredPricedCostCoherentSnapshotDoesNotDropBetweenReads reproduces
+// the race where a pending chat call settles normally AFTER wholeRun is
+// snapshotted by broker.snapshot and BEFORE v16PricedCostForSnapshot runs.
+// Because broker.snapshot captures PricedUsage under the same session.mu lock
+// as wholeRun's settled counters, the call is counted exactly once (at its
+// in-flight bound for the pre-settlement snapshot, and at its exact settled
+// usage for a post-settlement snapshot) and is never dropped or double-counted.
+func TestV20ScoredPricedCostCoherentSnapshotDoesNotDropBetweenReads(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var upstreamLen atomic.Uint64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamLen.Store(uint64(len(body)))
+		close(entered)
+		<-release
+		writeJSON(w, http.StatusOK, map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "settled"}}},
+			"usage":   map[string]int{"prompt_tokens": 150, "completion_tokens": 40},
+		})
+	}))
+	defer upstream.Close()
+
+	const sourceIP = "192.0.2.221"
+	broker, sessionID, _ := setupBrokerSessionForBenchVersion(t, upstream, sourceIP, protocol.BenchVersionV20)
+	startSnap, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dispatch a chat call and pause it in flight.
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- callChatWithContext(context.Background(), broker, sourceIP, `{"model":"ignored","messages":[{"role":"user","content":"settles between snapshot and pricing"}]}`)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("chat request did not reach upstream")
+	}
+	wantBound := upstreamLen.Load()
+	if wantBound == 0 {
+		t.Fatal("expected non-empty upstream request body")
+	}
+
+	// Snapshot wholeRun while the call is still in flight (as relayRunInterval does).
+	endSnapInFlight, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wholeRunInFlight, err := relayUsageSince(startSnap, endSnapInFlight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wholeRunPricedInFlight := pricedUsageSince(startSnap.PricedUsage, endSnapInFlight.PricedUsage)
+	if wholeRunInFlight.PromptTokens != 0 || wholeRunPricedInFlight == nil || wholeRunPricedInFlight.chatPendingBytes != wantBound {
+		t.Fatalf("in-flight snapshot mismatch: wholeRun=%+v priced=%+v", wholeRunInFlight, wholeRunPricedInFlight)
+	}
+
+	// Now let the pending chat call settle normally BEFORE pricing runs.
+	close(release)
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat status = %d, want 200", rec.Code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("chat handler did not finish")
+	}
+	liveAfterSettle, ok := broker.sessionPricedUsage(sessionID)
+	if !ok || liveAfterSettle.chatPendingBytes != 0 || liveAfterSettle.promptTokens != 150 || liveAfterSettle.completionTokens != 40 {
+		t.Fatalf("live post-settlement usage = %+v, want pending=0 prompt=150 completion=40", liveAfterSettle)
+	}
+
+	// Pricing with the coherent in-flight snapshot still counts the call once
+	// at its in-flight bound (never dropped to 0 despite live pending now 0).
+	srv := &server{broker: broker}
+	summaryInFlight := srv.v16PricedCostForSnapshot(
+		protocol.BenchVersionV20, scoregates.PricedCostEnforce,
+		&wholeRunInFlight, wholeRunPricedInFlight, sessionID, 350,
+	)
+	if summaryInFlight == nil || summaryInFlight.PromptTokens != wantBound || summaryInFlight.CompletionTokens != 0 {
+		t.Fatalf("coherent in-flight priced_cost = %+v, want prompt=%d completion=0", summaryInFlight, wantBound)
+	}
+
+	// A snapshot taken after settlement counts exact settled tokens once (never double-counted).
+	endSnapSettled, err := broker.snapshot(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wholeRunSettled, err := relayUsageSince(startSnap, endSnapSettled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wholeRunPricedSettled := pricedUsageSince(startSnap.PricedUsage, endSnapSettled.PricedUsage)
+	summarySettled := srv.v16PricedCostForSnapshot(
+		protocol.BenchVersionV20, scoregates.PricedCostEnforce,
+		&wholeRunSettled, wholeRunPricedSettled, sessionID, 350,
+	)
+	if summarySettled == nil || summarySettled.PromptTokens != 150 || summarySettled.CompletionTokens != 40 {
+		t.Fatalf("coherent post-settlement priced_cost = %+v, want prompt=150 completion=40", summarySettled)
+	}
+
+	// pricedUsageSince also excludes pre-run cancelled chat tokens (e.g. from a route probe).
+	preRun := &brokerPricedUsage{chatCancelledPromptTokens: 25, chatCancelledCompletionTokens: 5}
+	postRun := &brokerPricedUsage{chatCancelledPromptTokens: 75, chatCancelledCompletionTokens: 15, chatPendingBytes: 100}
+	interval := pricedUsageSince(preRun, postRun)
+	if interval == nil || interval.chatCancelledPromptTokens != 50 || interval.chatCancelledCompletionTokens != 10 || interval.chatPendingBytes != 100 {
+		t.Fatalf("pricedUsageSince = %+v, want cancelled 50/10 pending 100", interval)
+	}
+}

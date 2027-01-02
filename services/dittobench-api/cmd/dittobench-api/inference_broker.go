@@ -5011,6 +5011,7 @@ func (b *inferenceBroker) snapshot(id string) (relayHealthSnapshot, error) {
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	pricedUsage := sessionPricedUsageLocked(session)
 	return relayHealthSnapshot{
 		AccountingVersion: 2, Status: "ok", Requests: session.requests,
 		Successes: session.successes, InfrastructureFailures: session.failures,
@@ -5030,6 +5031,7 @@ func (b *inferenceBroker) snapshot(id string) (relayHealthSnapshot, error) {
 		CallerCancellations:       session.callerCancels, UpstreamAttempts: session.upstreamAttempts,
 		Provider: session.provider, ProfileRevision: session.profileRevision,
 		Model: session.model, FrontierOracleRun: session.frontierOracleRun,
+		PricedUsage:      &pricedUsage,
 		UsageAvailable:   session.usageAvailable,
 		UsageUnavailable: session.usageUnavailable, PromptTokens: session.promptTokens,
 		PromptBytes: session.promptBytes, CompletionTokens: session.completionTokens,

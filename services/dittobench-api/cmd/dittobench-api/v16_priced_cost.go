@@ -143,20 +143,10 @@ type brokerPricedUsage struct {
 	decisionOutputTokens          uint64
 }
 
-// sessionPricedUsage reads a session's totals. ok is false when the session
-// does not exist.
-func (b *inferenceBroker) sessionPricedUsage(id string) (brokerPricedUsage, bool) {
-	if b == nil || id == "" {
-		return brokerPricedUsage{}, false
-	}
-	b.mu.RLock()
-	session := b.sessions[id]
-	b.mu.RUnlock()
-	if session == nil {
-		return brokerPricedUsage{}, false
-	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
+// sessionPricedUsageLocked builds a brokerPricedUsage snapshot while the
+// caller holds session.mu. Shared by sessionPricedUsage and broker.snapshot so
+// wholeRun and pending/cancelled counters can be read at the exact same instant.
+func sessionPricedUsageLocked(session *brokerSession) brokerPricedUsage {
 	return brokerPricedUsage{
 		// Bench v20+: chat and embedding calls still in flight or cancelled /
 		// unreadable after dispatch are priced at their settled usage (if
@@ -175,7 +165,44 @@ func (b *inferenceBroker) sessionPricedUsage(id string) (brokerPricedUsage, bool
 		// upper bound until it settles (decision_lane.go).
 		decisionInputTokens:  satAddUint64(session.decisionInputTokens, session.decisionPendingBytes),
 		decisionOutputTokens: session.decisionOutputTokens,
-	}, true
+	}
+}
+
+// pricedUsageSince narrows an end-of-run brokerPricedUsage snapshot to the
+// [start, end] relay interval by subtracting any pre-run cancelled chat tokens
+// (for example from a cancelled route probe before relayStart) while keeping
+// the coherent end-of-run pending bounds and embedding/decision totals.
+func pricedUsageSince(start, end *brokerPricedUsage) *brokerPricedUsage {
+	if end == nil {
+		return nil
+	}
+	out := *end
+	if start != nil {
+		if out.chatCancelledPromptTokens >= start.chatCancelledPromptTokens {
+			out.chatCancelledPromptTokens -= start.chatCancelledPromptTokens
+		}
+		if out.chatCancelledCompletionTokens >= start.chatCancelledCompletionTokens {
+			out.chatCancelledCompletionTokens -= start.chatCancelledCompletionTokens
+		}
+	}
+	return &out
+}
+
+// sessionPricedUsage reads a session's totals. ok is false when the session
+// does not exist.
+func (b *inferenceBroker) sessionPricedUsage(id string) (brokerPricedUsage, bool) {
+	if b == nil || id == "" {
+		return brokerPricedUsage{}, false
+	}
+	b.mu.RLock()
+	session := b.sessions[id]
+	b.mu.RUnlock()
+	if session == nil {
+		return brokerPricedUsage{}, false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return sessionPricedUsageLocked(session), true
 }
 
 // relayUsageComplete is the chat-accounting trust bit for pricing: every
@@ -189,11 +216,34 @@ func relayUsageComplete(usage protocol.TokenUsage) bool {
 // relay interval (nil off the scored path). cases is every scored case,
 // datagen and slice. nil below bench 16.
 func (s *server) v16PricedCostFor(benchVersion int, posture scoregates.PricedCostPosture, wholeRun *protocol.TokenUsage, sessionID string, cases int) *protocol.PricedCostSummary {
+	return s.v16PricedCostForSnapshot(benchVersion, posture, wholeRun, nil, sessionID, cases)
+}
+
+// v16PricedCostForSnapshot prices one run using wholeRunSession when provided
+// (captured under the same session.mu lock as wholeRun in broker.snapshot so a
+// chat call settling between wholeRun and pricing can neither be dropped nor
+// double-counted). When wholeRunSession is nil, it falls back to reading the
+// live broker session.
+func (s *server) v16PricedCostForSnapshot(
+	benchVersion int,
+	posture scoregates.PricedCostPosture,
+	wholeRun *protocol.TokenUsage,
+	wholeRunSession *brokerPricedUsage,
+	sessionID string,
+	cases int,
+) *protocol.PricedCostSummary {
 	if !protocol.PricedCostBenchVersion(benchVersion) {
 		return nil
 	}
 	var usage scoregates.PricedCostUsage
-	session, haveSession := s.broker.sessionPricedUsage(sessionID)
+	var session brokerPricedUsage
+	var haveSession bool
+	if wholeRunSession != nil {
+		session = *wholeRunSession
+		haveSession = true
+	} else {
+		session, haveSession = s.broker.sessionPricedUsage(sessionID)
+	}
 	if haveSession {
 		usage.EmbeddingTokens = session.embeddingTokens
 		usage.DecisionCalls = session.decisionCalls
@@ -211,8 +261,10 @@ func (s *server) v16PricedCostFor(benchVersion int, posture scoregates.PricedCos
 			// (session.promptTokens / session.completionTokens), which only
 			// counts calls that reached normal 2xx settlement in proxy().
 			// Cancelled/unreadable/non-2xx calls return before booking
-			// session.promptTokens, so chatCancelled* and chatPendingBytes are
-			// strictly disjoint from wholeRun and match sessionPricedUsage.
+			// session.promptTokens, and wholeRunSession is captured under the
+			// same session.mu lock as wholeRun, so chatCancelled* and
+			// chatPendingBytes are strictly disjoint from wholeRun without a
+			// race window between normal settlement and pricing.
 			usage.PromptTokens = satAddUint64(
 				usage.PromptTokens,
 				satAddUint64(session.chatCancelledPromptTokens, session.chatPendingBytes),
