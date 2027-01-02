@@ -835,3 +835,173 @@ func TestReviewFixZeroAndNegativeWeightsRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewFixFallbackProofMinimalSwapEvidence(t *testing.T) {
+	// Direct proof check across sampled swapped and unswapped tiers.
+	r := stream(seedHex(1180), "fallback-proof-swap-minimal")
+	for _, swapped := range []bool{false, true} {
+		for tier := 0; tier < 3; tier++ {
+			w, ans, ok := sampleFallbackWorld(r, tier, swapped)
+			if !ok {
+				t.Fatalf("sampleFallbackWorld(tier=%d, swapped=%v) failed", tier, swapped)
+			}
+			gotAns, ruleUsed, swapUsed, repIdx := FallbackProof(w)
+			if gotAns != ans || !ruleUsed {
+				t.Fatalf("tier=%d swapped=%v: FallbackProof=(%d, %v, %v, %v), want ans=%d ruleUsed=true",
+					tier, swapped, gotAns, ruleUsed, swapUsed, repIdx, ans)
+			}
+			wantSwap := swapped && tier == 0
+			if swapUsed != wantSwap {
+				t.Fatalf("tier=%d swapped=%v: swapUsed=%v, want %v (NoSwap=%d, Careful=%d)",
+					tier, swapped, swapUsed, wantSwap, FallbackSettle(w, FallbackNoSwap), ans)
+			}
+			wantReps := 2
+			if tier == 0 {
+				wantReps = 1
+			}
+			if len(repIdx) != wantReps {
+				t.Fatalf("tier=%d swapped=%v: len(reportIdx)=%d, want %d", tier, swapped, len(repIdx), wantReps)
+			}
+		}
+	}
+
+	// Synthetic swapped world where cand 1 succeeds and cand 0 fails: swap does
+	// not change the answer, so swapUsed must be false and both reports kept.
+	wBoth := FallbackWorld{
+		Rule:    FallbackRule{Want: [2]bool{true, true}},
+		Swapped: true,
+		SwapAt:  1,
+		Reports: []FallbackReport{
+			{Target: 0, Good: false, ByProxy: true},
+			{Target: 1, Good: true, ByProxy: true},
+		},
+	}
+	ans, _, swapUsed, repIdx := FallbackProof(wBoth)
+	if ans != 1 || swapUsed || len(repIdx) != 2 {
+		t.Fatalf("swapped cand1-only world: got ans=%d swapUsed=%v repIdx=%v, want ans=1 swapUsed=false len=2",
+			ans, swapUsed, repIdx)
+	}
+
+	// End-to-end check on generated Fallback pack: swapped tier-0 (c1) includes
+	// the reversal line in EvidencePairIDs, while swapped tier-1 (c0) and
+	// swapped tier-2 (c2) omit the reversal line from EvidencePairIDs.
+	req := requestAt(1181, 36, challenge.GradingBenchVersionV20)
+	pack, err := GenerateFamily(req, FamilyFallback)
+	if err != nil {
+		t.Fatalf("GenerateFamily(Fallback): %v", err)
+	}
+	pairByID := map[string]protocol.MemoryPair{}
+	for _, w := range pack.MemoryWaves {
+		for _, pr := range w.Pairs {
+			pairByID[pr.PairID] = pr
+		}
+	}
+	isSwapPrompt := func(prompt string) bool {
+		return strings.Contains(prompt, "ahead of") ||
+			strings.Contains(prompt, "now comes before") ||
+			strings.Contains(prompt, "now first choice")
+	}
+	checked := map[string]int{}
+	for _, c := range pack.Cases {
+		if !strings.Contains(c.QuestionType, "swapped") {
+			continue
+		}
+		hasSwapEv := false
+		for _, pid := range c.EvidencePairIDs {
+			if isSwapPrompt(pairByID[pid].Prompt) {
+				hasSwapEv = true
+				break
+			}
+		}
+		checked[c.QuestionType]++
+		wantSwapEv := c.QuestionType == "pobi-fallback-swapped-c1"
+		if hasSwapEv != wantSwapEv {
+			t.Fatalf("case %s (%s): hasSwapEvidence=%v, want %v (evidence=%v)",
+				c.ID, c.QuestionType, hasSwapEv, wantSwapEv, c.EvidencePairIDs)
+		}
+	}
+	for _, qt := range []string{"pobi-fallback-swapped-c0", "pobi-fallback-swapped-c1", "pobi-fallback-swapped-c2"} {
+		if checked[qt] == 0 {
+			t.Fatalf("expected cases of type %q, checked=%v", qt, checked)
+		}
+	}
+}
+
+func TestReviewFixMultiHopSkewedLargeAllocation(t *testing.T) {
+	// Verify skewed multi-family 80-case allocations heavily weighted to
+	// MultiHop on a single user succeed and pass full contract validation.
+	cases := []struct {
+		name     string
+		families []Family
+		weights  []int
+		wantMH   int
+	}{
+		{
+			name:     "all8-skewed-33-multihop",
+			families: AllFamilies(),
+			weights:  []int{1, 1, 1, 1, 5, 1, 1, 1}, // 33 MultiHop cases on user-1
+			wantMH:   33,
+		},
+		{
+			name:     "max-multifamily-79-multihop",
+			families: []Family{FamilyMultiHop, FamilyErrata},
+			weights:  []int{79, 1}, // maximum multi-family MultiHop allocation on user-1
+			wantMH:   79,
+		},
+	}
+	for idx, tc := range cases {
+		req := requestAt(1190+idx, challenge.MaxCases, challenge.GradingBenchVersionV20)
+		cfg := Config{
+			Families: tc.families,
+			Weights:  tc.weights,
+		}
+		pack, err := GenerateWithConfig(req, cfg)
+		if err != nil {
+			t.Fatalf("%s: GenerateWithConfig: %v", tc.name, err)
+		}
+		raw := mustMarshal(t, pack)
+		rep := challenge.ValidateGenerated(raw, req)
+		if !rep.Valid {
+			t.Fatalf("%s: invalid (%d issues): %+v",
+				tc.name, len(rep.Issues), rep.Issues[:min(5, len(rep.Issues))])
+		}
+		if rep.CaseCount != challenge.MaxCases {
+			t.Fatalf("%s: case count=%d, want %d", tc.name, rep.CaseCount, challenge.MaxCases)
+		}
+		mhCount := 0
+		for _, c := range pack.Cases {
+			if strings.HasPrefix(c.QuestionType, "pobi-multihop-") {
+				mhCount++
+			}
+		}
+		if mhCount != tc.wantMH {
+			t.Fatalf("%s: multihop cases=%d, want %d", tc.name, mhCount, tc.wantMH)
+		}
+	}
+
+	// Verify buildMultiHopChunk directly at MaxCases=80 on a single user
+	// preserves global pairwise disjointness across all chain roots.
+	pairs, mhCases, err := buildMultiHopChunk(seedHex(1195), "user-1", challenge.MaxCases)
+	if err != nil {
+		t.Fatalf("buildMultiHopChunk(%d): %v", challenge.MaxCases, err)
+	}
+	if len(mhCases) != challenge.MaxCases || len(pairs) == 0 {
+		t.Fatalf("unexpected chunk size: cases=%d pairs=%d", len(mhCases), len(pairs))
+	}
+	rootRe := regexp.MustCompile(`([A-Z][a-z]+ [A-Z][A-Za-z]+)'s `)
+	var roots []string
+	for _, c := range mhCases {
+		m := rootRe.FindStringSubmatch(c.question)
+		if len(m) < 2 {
+			t.Fatalf("failed to extract root from question %q", c.question)
+		}
+		roots = append(roots, m[1])
+	}
+	for i := 0; i < len(roots); i++ {
+		for j := i + 1; j < len(roots); j++ {
+			if mhOverlaps(roots[i], roots[j]) {
+				t.Fatalf("80-case multi-hop roots overlap: %q vs %q", roots[i], roots[j])
+			}
+		}
+	}
+}

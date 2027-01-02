@@ -141,7 +141,7 @@ func FallbackSettle(w FallbackWorld, r FallbackReader) int {
 func FallbackProof(w FallbackWorld) (answer int, ruleUsed, swapUsed bool, reportIdx []int) {
 	answer = FallbackSettle(w, FallbackCareful)
 	ruleUsed = true
-	swapUsed = w.Swapped
+	swapUsed = w.Swapped && FallbackSettle(w, FallbackNoSwap) != answer
 
 	order := [2]int{0, 1}
 	if w.Swapped {
@@ -151,9 +151,10 @@ func FallbackProof(w FallbackWorld) (answer int, ruleUsed, swapUsed bool, report
 	for i, rep := range w.Reports {
 		lastRep[rep.Target] = i
 	}
-	// Short-circuit: if first-in-priority wins, only its latest report is
+	// Short-circuit: if first-in-priority wins and priority order is fixed in
+	// the proof (unswapped, or swap is cited), only its latest report is
 	// strictly needed; otherwise both candidates' latest reports are needed.
-	if answer == order[0] {
+	if answer == order[0] && (!w.Swapped || swapUsed) {
 		if lastRep[order[0]] >= 0 {
 			reportIdx = append(reportIdx, lastRep[order[0]])
 		}

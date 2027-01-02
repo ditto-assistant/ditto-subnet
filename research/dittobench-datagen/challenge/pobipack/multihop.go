@@ -146,6 +146,56 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 	usedValues := map[string]bool{}
 	var allUsedNames []string
 
+	// Build deterministic fallback first-name and surname pools: handcrafted
+	// extra names first, followed by shuffled compound names so even the
+	// maximum single-user allocation (up to MaxCases=80, ~560+ people) stays
+	// globally substring-disjoint without exhausting the pool.
+	extraMaleFirst := append([]string(nil), mhExtraMaleFirst...)
+	shuffle(r, extraMaleFirst)
+	synthMale := mhBuildCompoundNames(mhSynthMaleStems, mhSynthMaleCodas)
+	shuffle(r, synthMale)
+	extraMaleFirst = append(extraMaleFirst, synthMale...)
+
+	extraFemaleFirst := append([]string(nil), mhExtraFemaleFirst...)
+	shuffle(r, extraFemaleFirst)
+	synthFemale := mhBuildCompoundNames(mhSynthFemaleStems, mhSynthFemaleCodas)
+	shuffle(r, synthFemale)
+	extraFemaleFirst = append(extraFemaleFirst, synthFemale...)
+
+	extraSurnames := append([]string(nil), mhExtraSurnames...)
+	shuffle(r, extraSurnames)
+	synthSur := mhBuildCompoundNames(mhSynthSurnamePrefixes, mhSynthSurnameSuffixes)
+	shuffle(r, synthSur)
+	extraSurnames = append(extraSurnames, synthSur...)
+
+	usedFirst := map[string]bool{}
+	usedSurname := map[string]bool{}
+	maleFirstPos := 0
+	femaleFirstPos := 0
+	surnamePos := 0
+
+	pickFallbackToken := func(pool []string, cursor *int, used map[string]bool, forbidden []string, extraBan string) (string, bool) {
+		for *cursor < len(pool) {
+			tok := pool[*cursor]
+			if used[tok] || mhOverlapsAny(tok, allUsedNames) {
+				*cursor++
+				continue
+			}
+			break
+		}
+		for i := *cursor; i < len(pool); i++ {
+			tok := pool[i]
+			if used[tok] || mhOverlapsAny(tok, allUsedNames) || mhOverlapsAny(tok, forbidden) {
+				continue
+			}
+			if extraBan != "" && mhOverlaps(tok, extraBan) {
+				continue
+			}
+			return tok, true
+		}
+		return "", false
+	}
+
 	drawPerson := func(wantSex byte, chainNames []string) (mhPerson, bool) {
 		for _, p := range allPeople {
 			if usedPeople[p.name] {
@@ -161,22 +211,42 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 			allUsedNames = append(allUsedNames, p.name)
 			return p, true
 		}
-		// Fallback if single-user pack is large (e.g. 20 cases * 9 people):
-		// allow fresh surname combinations never used before.
-		for try := 0; try < 200; try++ {
-			var first string
-			var sex byte
-			if wantSex == 'M' || (wantSex == 'U' && r.IntN(2) == 0) {
-				first = pick(r, mhExtraMaleFirst)
-				sex = 'M'
+		// Fallback when primary pool is exhausted on large/skewed single-user
+		// allocations: combine fresh disjoint first names and surnames.
+		var sexOrder []byte
+		switch wantSex {
+		case 'M':
+			sexOrder = []byte{'M'}
+		case 'F':
+			sexOrder = []byte{'F'}
+		default:
+			if r.IntN(2) == 0 {
+				sexOrder = []byte{'M', 'F'}
 			} else {
-				first = pick(r, mhExtraFemaleFirst)
-				sex = 'F'
+				sexOrder = []byte{'F', 'M'}
 			}
-			cand := first + " " + pick(r, mhExtraSurnames)
+		}
+		for _, sex := range sexOrder {
+			pool := extraFemaleFirst
+			cursor := &femaleFirstPos
+			if sex == 'M' {
+				pool = extraMaleFirst
+				cursor = &maleFirstPos
+			}
+			first, ok := pickFallbackToken(pool, cursor, usedFirst, chainNames, "")
+			if !ok {
+				continue
+			}
+			surname, ok := pickFallbackToken(extraSurnames, &surnamePos, usedSurname, chainNames, first)
+			if !ok {
+				return mhPerson{}, false
+			}
+			cand := first + " " + surname
 			if usedPeople[cand] || mhOverlapsAny(cand, chainNames) || mhOverlapsAny(cand, allUsedNames) {
 				continue
 			}
+			usedFirst[first] = true
+			usedSurname[surname] = true
 			usedPeople[cand] = true
 			allUsedNames = append(allUsedNames, cand)
 			return mhPerson{name: cand, sex: sex}, true
@@ -195,8 +265,9 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 			return v, true
 		}
 		// Synthesize a distinct modifier-prefixed value if exhausted on huge single-family packs.
-		for try := 0; try < 100; try++ {
-			v := pick(r, mhValueQualifiers) + " " + pick(r, spec.values)
+		total := len(mhValueQualifiers) * len(spec.values)
+		for _, idx := range r.Perm(total) {
+			v := mhValueQualifiers[idx/len(spec.values)] + " " + spec.values[idx%len(spec.values)]
 			if usedValues[v] || mhOverlapsAny(v, forbidden) {
 				continue
 			}
@@ -457,7 +528,7 @@ func buildMultiHopChunk(seed, userID string, n int) ([]rawPair, []rawCase, error
 		guard = append(guard, st.distractors...)
 		for k := 1; k < len(stories) && len(guard) < challenge.MaxDistractors; k++ {
 			other := stories[(si+k)%len(stories)]
-			if other.goldValue != st.goldValue && !slices.Contains(guard, other.goldValue) {
+			if other.goldValue != st.goldValue && !mhOverlaps(other.goldValue, st.goldValue) && !slices.Contains(guard, other.goldValue) {
 				guard = append(guard, other.goldValue)
 			}
 		}
@@ -763,4 +834,51 @@ var mhExtraSurnames = []string{
 }
 var mhValueQualifiers = []string{
 	"Old", "Little", "Upper", "Lower", "West", "East", "North", "South",
+}
+
+func mhBuildCompoundNames(prefixes, suffixes []string) []string {
+	out := make([]string, 0, len(prefixes)*len(suffixes))
+	for _, p := range prefixes {
+		for _, s := range suffixes {
+			out = append(out, p+s)
+		}
+	}
+	return out
+}
+
+// Disjoint syllable tables for high-capacity fallback name synthesis (720 male
+// firsts, 720 female firsts, 1,428 surnames), supporting up to MaxCases=80
+// MultiHop cases on a single user while keeping every name globally disjoint.
+var mhSynthMaleStems = []string{
+	"Aldr", "Bram", "Cald", "Dorn", "Elvr", "Fenn", "Garr", "Hald", "Jorv", "Keld",
+	"Lorv", "Marv", "Nord", "Orlv", "Perr", "Quor", "Rald", "Sorn", "Talv", "Ulvr",
+	"Varn", "Weld", "Yorv", "Zald", "Brev", "Corv", "Drav", "Fald", "Golv", "Korn",
+}
+var mhSynthMaleCodas = []string{
+	"ic", "en", "on", "an", "in", "or", "ar", "er", "is", "us", "al", "el",
+	"ol", "ak", "ek", "ok", "ik", "am", "em", "im", "om", "as", "es", "os",
+}
+
+var mhSynthFemaleStems = []string{
+	"Alin", "Brel", "Celn", "Delv", "Elan", "Fior", "Galn", "Heln", "Iren", "Joln",
+	"Kaln", "Lyrn", "Meln", "Noln", "Orin", "Peln", "Quin", "Roln", "Seln", "Toln",
+	"Ulin", "Veln", "Wyln", "Yeln", "Zeln", "Bryn", "Cral", "Drel", "Frel", "Grel",
+}
+var mhSynthFemaleCodas = []string{
+	"ina", "ela", "ora", "ara", "isa", "ena", "ona", "ala", "ira", "ura", "ana", "ima",
+	"ema", "oma", "ila", "ola", "ula", "ita", "eta", "ota", "iva", "eva", "ova", "ida",
+}
+
+var mhSynthSurnamePrefixes = []string{
+	"Alst", "Balk", "Bran", "Calv", "Colt", "Denv", "Dors", "Elst", "Falt", "Fens",
+	"Gars", "Glan", "Halv", "Hens", "Jerv", "Kelv", "Kens", "Lant", "Lest", "Malv",
+	"Mers", "Norv", "Orst", "Palt", "Pens", "Quen", "Ralt", "Rens", "Salv", "Sens",
+	"Talt", "Tens", "Ulms", "Vald", "Vens", "Walv", "Wens", "Yarv", "Yens", "Zalt",
+	"Zens", "Bens",
+}
+var mhSynthSurnameSuffixes = []string{
+	"ford", "mere", "shaw", "burn", "gate", "holm", "beck", "dale", "dene", "fell",
+	"gill", "hope", "land", "mead", "more", "vale", "burg", "wold", "wood", "port",
+	"ward", "kirk", "hall", "hill", "hart", "horn", "helm", "holt", "wick", "mont",
+	"hurst", "combe", "thorp", "cliff",
 }
