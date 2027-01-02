@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.602.1 (2027-01-02)
+
+### Bug Fixes
+
+- **scorer**: Price cancelled and in-flight chat and embedding calls from v20
+  ([#4096](https://github.com/ditto-assistant/ditto-subnet/pull/4096),
+  [`2adef38`](https://github.com/ditto-assistant/ditto-subnet/commit/2adef38d65e7f3df6f1983e978eea63bfa4bedd5))
+
+### Chores
+
+- **merge-queue**: Enable alembic sequence and fix lease cancel flake
+  ([#4097](https://github.com/ditto-assistant/ditto-subnet/pull/4097),
+  [`0c7ed80`](https://github.com/ditto-assistant/ditto-subnet/commit/0c7ed80c0b024bc96cedc0b7559edd30bf80cefb))
+
+
 ## v0.602.0 (2027-01-02)
 
 ### Chores
