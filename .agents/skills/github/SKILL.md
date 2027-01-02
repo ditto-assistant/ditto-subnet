@@ -110,6 +110,11 @@ Exit codes: `2` not in a stack; `3` conflict; `4` API failure; `5` invalid argum
 
 ## Merge a stack
 
+For ordinary single-PR merges on `ditto-subnet`, enqueue the ready PR through
+Ditto Merge Queue (`.ditto/merge-queue.toml`) by commenting `@ditto merge` or
+running `heyditto merge add <pr>` instead of racing manual `gh pr merge` calls
+against Platform migrations or `Release` runs (see `docs/MONOREPO-RELEASES.md`).
+
 `gh stack` has no merge command, and a GitHub-linked stack rejects both `gh pr merge` and the synchronous REST merge. Use the async endpoint:
 
 ```bash

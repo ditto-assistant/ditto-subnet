@@ -216,6 +216,79 @@ manual controller dispatch remains the explicit path to deploy an exact
 main-ancestry commit without enabling automatic deployment for later runs;
 it does not require that commit to have a published release tag.
 
+## Merge queue and GitHub rulesets
+
+Ready pull requests land on `main` through Ditto Merge Queue
+(`.ditto/merge-queue.toml`) instead of manual `gh pr merge` calls.
+
+### Queue workflow and checks
+
+- **Enqueue:** comment `@ditto merge` on the PR, run `heyditto merge add <pr>`,
+  or call `update_merge_queue` (`action: add`). Leave with `@ditto merge stop`
+  or `heyditto merge leave <pr>`, and check position with
+  `heyditto merge status [<pr>]`.
+- **Modifiers:** pass `urgent` to skip the 15-minute release batch window, or
+  `fixes-base` to repair a held `main` branch after a failed post-merge gate.
+- **Merge method:** squash (`method = "squash"`).
+- **Unconditional `required_checks`:** `.ditto/merge-queue.toml` lists only
+  checks that run unconditionally on every PR (`title`, `release-plan`,
+  `validator-stack-runtime-e2e`, `lint-and-test / static`, and
+  `lint-and-test / tests (0..2)`). A skipped or missing check in
+  `required_checks` never settles as passed; path-filtered component CI checks
+  (such as Platform, Backroom, DittoBench, and screener workflows) are still
+  awaited while running without being listed in `required_checks`.
+- **Post-merge watches and batching:** `[[merge_queue.after]]` watches
+  `verify-source` on every push to `main` and `release` whenever a PR touches
+  release-selecting paths. `[merge_queue.batch]` holds a 15-minute window on
+  those same release-selecting paths so ready release PRs collapse into one
+  `Release` run, while non-releasing PRs merge without waiting for a batch
+  window. `ditto/tests/test_merge_queue_config.py` keeps the queue's required
+  checks, Alembic sequence entry, and release path list aligned with
+  `release/components.toml` and `.github/workflows/`.
+
+### Alembic linear-history auto-reparenting
+
+`.ditto/merge-queue.toml` configures a `[[merge_queue.sequence]]` block for
+Platform migrations:
+
+```toml
+[[merge_queue.sequence]]
+dir = "apps/platform/alembic/versions"
+format = "alembic"
+extension = ".py"
+checks = ["Platform migration order", "migration-order/merge-result"]
+```
+
+When multiple PRs adding Alembic revisions are queued concurrently:
+
+1. The first migration PR merges cleanly onto `main`, advancing the Alembic head.
+2. Before merging the next queued migration PR, the merge queue parses its new
+   `.py` migration under `apps/platform/alembic/versions`, automatically
+   reparents its `down_revision` onto the newly merged head on `main` (and
+   adjusts ordering metadata if needed), and pushes the updated PR branch.
+3. The queue waits for both `Platform migration order` (the workflow job) and
+   `migration-order/merge-result` (the commit status enforced by branch
+   protection) to pass on the reparented head before squash-merging.
+
+Authors should still rebase onto current `origin/main` before opening a PR and
+verify locally with `python scripts/check_migration_order.py origin/main`.
+Auto-reparenting resolves linear `down_revision` chaining, not semantic schema
+conflicts on the same tables.
+
+### GitHub branch ruleset prerequisite
+
+GitHub rejects merge queue squash merges with HTTP 405 if a repository
+`"update"` ruleset restricts who can update `main` without authorizing the
+merge queue app.
+
+- Repository `"update"` rulesets (specifically
+  `ditto-subnet main admin-only updates`, ID `23616518`) must include
+  `ditto-code` (`Integration 3889634`) with `bypass_mode: "pull_request"`.
+- `bypass_mode: "pull_request"` permits `ditto-code` to merge approved pull
+  requests while keeping direct pushes to `main` completely blocked.
+- All SOC 2, independent code review, and required status-check rulesets must
+  remain 100% enforced with zero bypass for `ditto-code`.
+
 ## Protected environment configuration
 
 The `prod` GitHub environment must allow only `main` and contain:

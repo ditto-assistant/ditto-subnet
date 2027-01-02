@@ -5,6 +5,7 @@
 | Concern | Canonical paths |
 |---|---|
 | Affected-component graph | `release/components.toml`, `scripts/release-plan.py` |
+| Ditto Merge Queue and GitHub rulesets | `.ditto/merge-queue.toml`, `ditto/tests/test_merge_queue_config.py`, `docs/MONOREPO-RELEASES.md` |
 | Semantic release and images | `.github/workflows/release.yml` |
 | Platform deployment | `.github/workflows/platform-deploy.yml` |
 | Screener controller deployment | `.github/workflows/screener-controller-deploy.yml` |

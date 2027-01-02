@@ -60,11 +60,19 @@ async-substrate-interface). Wire shapes are `ditto/api_models` (Pydantic).
   are present`) — taking the deploy and every DB test with it. Rebase onto
   current `origin/main` and point `down_revision` at its head before opening a
   PR, renumbering the `YYYY_MM_DD_` filename if main has moved past your date.
-  This is enforced, not just advised: `Migration order` resolves the **merge
-  result** rather than your branch alone, and every push to `main` re-checks
-  each open PR — so a PR that was green when you pushed it goes red the moment
-  someone else's migration lands, instead of staying mergeable. Reproduce
-  either locally with `python scripts/check_migration_order.py origin/main`.
+  This is enforced, not just advised: `Platform migration order` resolves the
+  **merge result** rather than your branch alone, and every push to `main`
+  re-checks each open PR (publishing `migration-order/merge-result`) so a PR
+  that was green when you pushed it goes red the moment someone else's
+  migration lands, instead of staying mergeable. Reproduce locally with
+  `python scripts/check_migration_order.py origin/main`. When multiple
+  migration PRs are queued concurrently in Ditto Merge Queue (`@ditto merge`),
+  `.ditto/merge-queue.toml` (`format = "alembic"` on
+  `apps/platform/alembic/versions`) automatically reparents each queued PR's
+  `down_revision` onto the newly merged head on `main` and waits for both
+  `Platform migration order` and `migration-order/merge-result` to pass before
+  merging. Auto-reparenting handles linear chaining only; still check for
+  conflicting DDL on the same tables.
 - **Adding a column to a hot table? Use `safe_add_column`.** `op.add_column`
   holds an `AccessExclusiveLock` until the migration commits, so a plain
   add-then-backfill stalls every writer for the length of the backfill — that is
@@ -154,5 +162,7 @@ enforces all four; Python checks run on 3.11 and 3.12.
 
 ## Branching
 
-`main` (release) ← `name/topic` feature branches. Open PRs into `main`. Do not
-commit directly to `main`; branch, push, and PR.
+`main` (release) <- `name/topic` feature branches. Open PRs into `main`. Do not
+commit directly to `main`; branch, push, open a PR, and enqueue through Ditto
+Merge Queue (`@ditto merge` or `heyditto merge add <pr>`) instead of racing
+manual merges.

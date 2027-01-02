@@ -22,15 +22,14 @@ required_checks = [
   "lint-and-test / tests (2)",
 ]
 
-# Planned once ditto-assistant/backend deploys Alembic down_revision support
-# (today's deployed mergequeue parser only accepts format = "timestamp" or
-# "integer" for filename-numbered SQL sequences). Uncomment after rollout:
-#
-# [[merge_queue.sequence]]
-# dir = "apps/platform/alembic/versions"
-# format = "alembic"
-# extension = ".py"
-# checks = ["Platform migration order", "migration-order/merge-result"]
+# Auto-reparent concurrent Platform Alembic migrations onto the latest head on
+# `main` when multiple migration PRs queue together, then wait for both the
+# workflow check and commit status to pass on the reparented head.
+[[merge_queue.sequence]]
+dir = "apps/platform/alembic/versions"
+format = "alembic"
+extension = ".py"
+checks = ["Platform migration order", "migration-order/merge-result"]
 
 # Every push to main (except semantic-release commits) runs Release ->
 # verify-source, which fails closed if any selected component's exact-source
