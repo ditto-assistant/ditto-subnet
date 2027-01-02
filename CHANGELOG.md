@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.603.0 (2027-01-02)
+
+### Features
+
+- **datagen**: Integrate 8 credited PoBI generator families as v20.2.0 MINOR
+  ([#4094](https://github.com/ditto-assistant/ditto-subnet/pull/4094),
+  [`d87e889`](https://github.com/ditto-assistant/ditto-subnet/commit/d87e88996b1af6f6ddb77d37df85e50f0bbd2bf7))
+
+
 ## v0.602.1 (2027-01-02)
 
 ### Bug Fixes
