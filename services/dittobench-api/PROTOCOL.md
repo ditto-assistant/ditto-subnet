@@ -7,6 +7,35 @@ starter kit **byte-for-byte**.
 
 All payloads are JSON over HTTP.
 
+## Bench v21 cancelled and in-flight inference pricing (staged)
+
+`v21CancelledInferencePricingFloor` (`protocol.BenchVersionV21`) extends the
+decision lane's in-flight and cancellation pricing rules to the **chat** and
+**embedding** lanes for both `details.priced_cost` and `details.run_budget`,
+without changing any frozen v2–v20 contract (avoiding a mid-bench rescore on
+active v20):
+
+- **In-flight upper bound.** Once a chat or platform embedding call is
+  dispatched upstream, its serialized request body size in bytes stands in as
+  an input-token upper bound (`chatPendingBytes` / `embeddingPendingBytes`) in
+  `sessionPricedUsage`, so `details.run_budget` and final `details.priced_cost`
+  immediately price calls still in flight.
+- **Cancelled or unreadable calls.** A dispatched chat or embedding call
+  cancelled by the harness or by run teardown, or whose relay response body
+  cannot be read, keeps that request-size upper bound as input tokens. When a
+  readable relay response carrying valid provider `usage` was already received
+  before cancellation (or on a metered non-2xx relay error), the exact reported
+  `prompt_tokens` and `completion_tokens` (or embedding `prompt_tokens`) are
+  charged instead of the byte bound.
+- **Uncharged paths.** A call cancelled before upstream dispatch (including
+  while queued or waiting on embedding backpressure), a transport failure with
+  no response, or a readable non-2xx refusal without usage is not charged.
+- **Settled receipt isolation.** Cancelled and in-flight bounds are tracked
+  separately from settled provider receipts (`session.promptTokens`,
+  `session.completionTokens`, `session.embeddingTokens`), so `details.token_usage`,
+  signed `v9AggregateModelTelemetry`, and 4104 grant-decline confirmation stay
+  strictly receipt-only.
+
 ## Bench v20 scoring floor (scorer-only, no contract yet)
 
 `scorer.V20ScoringFloor` gates scorer fixes that would change the telemetry or
@@ -148,7 +177,10 @@ error is still priced from its usage. A decision call still in flight when the
 run is priced is charged at its request size as input tokens (an upper bound).
 A call cancelled by the harness or by run teardown keeps that bound, as does
 a call whose relay response body cannot be read. A transport failure with no
-response is not charged. A practice run with no broker session
+response is not charged. From bench_version 21 the same in-flight,
+cancellation, and unreadable-body pricing rules apply to the chat and embedding
+lanes as well (see **Bench v21 cancelled and in-flight inference pricing** above).
+A practice run with no broker session
 meters nothing and names no `source`.
 
 ### Bench 16+ P95 harness-memory factor (`details.memory_factor`, SN-500)

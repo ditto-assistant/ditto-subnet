@@ -311,9 +311,28 @@ type brokerSession struct {
 	embeddingTokens     uint64
 	embeddingInputs     uint64
 	embeddingInputBytes uint64
-	requests            uint64
-	successes           uint64
-	failures            uint64
+	// Bench v21 cancelled and in-flight inference pricing (PROTOCOL.md).
+	// Mirrors decisionPendingBytes on the chat and embedding lanes:
+	//   - chatPendingBytes / embeddingPendingBytes hold the request-size upper
+	//     bound of dispatched calls still in flight, priced immediately by
+	//     sessionPricedUsage (run_budget and final priced_cost).
+	//   - chatCancelledPromptTokens / chatCancelledCompletionTokens /
+	//     embeddingCancelledTokens hold tokens booked from dispatched calls
+	//     that did not reach normal 2xx settlement (harness/teardown cancels,
+	//     unreadable bodies, or metered non-2xx relay errors). Kept apart from
+	//     promptTokens / completionTokens / embeddingTokens so settled receipt
+	//     counters (4104 confirmation, v9AggregateModelTelemetry) stay strictly
+	//     receipt-only while priced_cost and run_budget charge the full spend.
+	// Remain zero below v21CancelledInferencePricingFloor so v2..v20 stay
+	// byte-identical.
+	chatPendingBytes              uint64
+	chatCancelledPromptTokens     uint64
+	chatCancelledCompletionTokens uint64
+	embeddingPendingBytes         uint64
+	embeddingCancelledTokens      uint64
+	requests                      uint64
+	successes                     uint64
+	failures                      uint64
 	// minerRecoverableFailures counts authenticated Platform responses that
 	// the harness can handle itself. They remain failed requests and are
 	// returned unchanged, but do not make the validator infrastructure degraded.
@@ -4044,10 +4063,12 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 		session.mu.Unlock()
 		return embeddingResponse{}, fmt.Errorf("embedding session unavailable")
 	}
+	benchVersion := session.benchVersion
+	confirmationSession := session.confirmationSession
 	grantID, bearer, proxyURL, generation := session.grantID, session.bearer, session.proxyURL, session.generation
 	model := hostedEmbeddingModel
 	dimensions := embeddingDimensions
-	if session.confirmationSession {
+	if confirmationSession {
 		grant := session.confirmationGrants["embedding"]
 		grantID, bearer, proxyURL, generation = grant.GrantID, grant.Bearer, grant.ProxyURL, grant.Generation
 		model = grant.Model
@@ -4056,6 +4077,9 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 	privateKey := append(ed25519.PrivateKey(nil), session.privateKey...)
 	traceCtx := traceContextLocked(session, session.activeCaseGeneration, "", "", "")
 	session.mu.Unlock()
+	if usesCancelledInferencePricing(benchVersion) && ctx.Err() != nil {
+		return embeddingResponse{}, platformEmbeddingTransient{err: ctx.Err()}
+	}
 	body, err := json.Marshal(platformEmbeddingRequest{
 		Model: model, Input: inputs,
 		Dimensions: dimensions, EncodingFormat: "float",
@@ -4064,7 +4088,7 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 		return embeddingResponse{}, err
 	}
 	endpoint := proxyURL
-	if !session.confirmationSession {
+	if !confirmationSession {
 		endpoint, err = platformEmbeddingURL(proxyURL)
 		if err != nil {
 			return embeddingResponse{}, err
@@ -4094,16 +4118,28 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 	// flight while a concurrent sibling receives a terminal budget decline.
 	// This deliberately overestimates possible spend: the evidence guard only
 	// quarantines a decline when exhaustion is impossible even under this bound.
+	var pendingBytes uint64
 	session.mu.Lock()
 	session.embeddingDispatches++
-	if session.confirmationSession && caseGeneration != 0 {
+	if confirmationSession && caseGeneration != 0 {
 		snapshot := session.caseSnapshots[caseGeneration]
 		snapshot.EmbeddingDispatches++
 		session.caseSnapshots[caseGeneration] = snapshot
 	}
 	session.embeddingChargeUpperBound += uint64(len(body))
+	if usesCancelledInferencePricing(benchVersion) && !confirmationSession {
+		pendingBytes = uint64(len(body))
+		session.embeddingPendingBytes += pendingBytes
+	}
 	beginLedgerDispatchLocked(session)
 	session.mu.Unlock()
+	defer func() {
+		if pendingBytes > 0 {
+			session.mu.Lock()
+			releaseEmbeddingPendingLocked(session, pendingBytes)
+			session.mu.Unlock()
+		}
+	}()
 	response, err := b.client.Do(upstream)
 	var ledgerHeader http.Header
 	if err == nil {
@@ -4116,13 +4152,31 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 		b.notifyTerminalAgentFailure(session)
 	}
 	if err != nil {
+		if pendingBytes > 0 {
+			session.mu.Lock()
+			settleEmbeddingPendingLocked(session, &pendingBytes, embeddingRequestCanceled(ctx), 0)
+			session.mu.Unlock()
+		}
 		// No response at all: transport/connection fault, the transient class.
 		return embeddingResponse{}, platformEmbeddingTransient{err: err}
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, embeddingResponseLimit+1))
-	atCapacity := err == nil && platformEmbeddingIsAtCapacity(response)
-	if err != nil || len(responseBody) > embeddingResponseLimit || response.StatusCode < 200 || response.StatusCode >= 300 {
+	unreadable := err != nil || len(responseBody) > embeddingResponseLimit
+	atCapacity := !unreadable && platformEmbeddingIsAtCapacity(response)
+	if unreadable || response.StatusCode < 200 || response.StatusCode >= 300 {
+		if pendingBytes > 0 {
+			var usageTokens uint64
+			if !unreadable {
+				var metered platformEmbeddingResponse
+				if json.Unmarshal(responseBody, &metered) == nil && metered.Usage.PromptTokens > 0 {
+					usageTokens = uint64(metered.Usage.PromptTokens)
+				}
+			}
+			session.mu.Lock()
+			settleEmbeddingPendingLocked(session, &pendingBytes, unreadable, usageTokens)
+			session.mu.Unlock()
+		}
 		if atCapacity {
 			// Backpressure, not a fault. Checked before the 5xx branch below
 			// because it IS a 5xx; the Retry-After header is what tells the two
@@ -4157,6 +4211,15 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 	if json.Unmarshal(responseBody, &platformResponse) != nil || platformResponse.Model != model ||
 		len(platformResponse.Data) != len(inputs) || platformResponse.Usage.PromptTokens < 0 ||
 		platformResponse.Usage.TotalTokens != platformResponse.Usage.PromptTokens {
+		if pendingBytes > 0 {
+			var usageTokens uint64
+			if platformResponse.Usage.PromptTokens > 0 {
+				usageTokens = uint64(platformResponse.Usage.PromptTokens)
+			}
+			session.mu.Lock()
+			settleEmbeddingPendingLocked(session, &pendingBytes, true, usageTokens)
+			session.mu.Unlock()
+		}
 		return embeddingResponse{}, fmt.Errorf("invalid platform embedding response")
 	}
 	decoded := embeddingResponse{
@@ -4164,14 +4227,30 @@ func (b *inferenceBroker) forwardPlatformEmbedding(
 	}
 	for index, item := range platformResponse.Data {
 		if item.Index != index || len(item.Embedding) != dimensions {
+			if pendingBytes > 0 {
+				session.mu.Lock()
+				settleEmbeddingPendingLocked(session, &pendingBytes, true, uint64(platformResponse.Usage.PromptTokens))
+				session.mu.Unlock()
+			}
 			return embeddingResponse{}, fmt.Errorf("invalid platform embedding response")
 		}
 		for _, value := range item.Embedding {
 			if math.IsNaN(value) || math.IsInf(value, 0) {
+				if pendingBytes > 0 {
+					session.mu.Lock()
+					settleEmbeddingPendingLocked(session, &pendingBytes, true, uint64(platformResponse.Usage.PromptTokens))
+					session.mu.Unlock()
+				}
 				return embeddingResponse{}, fmt.Errorf("invalid platform embedding response")
 			}
 		}
 		decoded.Embeddings[index] = item.Embedding
+	}
+	if pendingBytes > 0 {
+		session.mu.Lock()
+		releaseEmbeddingPendingLocked(session, pendingBytes)
+		pendingBytes = 0
+		session.mu.Unlock()
 	}
 	return decoded, nil
 }
@@ -4470,6 +4549,8 @@ func (b *inferenceBroker) proxy(
 	if ablationScope != nil && ablationScope.lane == ablation.LaneOrdinary {
 		ordinaryAblationCall = ablationScope.reserveOrdinaryCall(true, body)
 	}
+	benchVersion := session.benchVersion
+	confirmationSession := session.confirmationSession
 	grantID, bearer, proxyURL, generation := session.grantID, session.bearer, session.proxyURL, session.generation
 	legacyGateway := session.legacyGateway
 	trustedChatHandler := session.trustedChatHandler
@@ -4526,11 +4607,25 @@ func (b *inferenceBroker) proxy(
 	var responseBody []byte
 	var responseStatus int
 	var responseFailureClass string
+	var responseBodyUnreadable bool
 	var preReservationReaderRejection bool
 	var totalLatency uint64
+	var pendingChatBytes uint64
+	defer func() {
+		if pendingChatBytes > 0 {
+			session.mu.Lock()
+			releaseChatPendingLocked(session, pendingChatBytes)
+			session.mu.Unlock()
+		}
+	}()
 	// Every ticket-scoped provider call is single-shot. Platform and the broker
 	// both park failures; only a Backroom ticket retry may repeat paid work.
 	func() {
+		if usesCancelledInferencePricing(benchVersion) && requestCtx.Err() != nil {
+			// Cancelled before upstream dispatch: nothing was sent to the relay,
+			// so no upstream work or pricing bound is incurred.
+			return
+		}
 		nonce := uuid.NewString()
 		requested := time.Now().UTC().Format("2006-01-02T15:04:05.000000+00:00")
 		req, buildErr := http.NewRequestWithContext(requestCtx, http.MethodPost, proxyURL, bytes.NewReader(body))
@@ -4562,6 +4657,14 @@ func (b *inferenceBroker) proxy(
 		}
 		session.mu.Lock()
 		session.upstreamAttempts++
+		if usesCancelledInferencePricing(benchVersion) && !confirmationSession {
+			// Bench v21+: until the dispatched call settles, its request size
+			// stands in for its prompt tokens (an upper bound, mirroring
+			// decisionPendingBytes), so in-flight and cancelled calls are never
+			// free to priced_cost or run_budget.
+			pendingChatBytes = uint64(len(body))
+			session.chatPendingBytes += pendingChatBytes
+		}
 		session.mu.Unlock()
 		started := time.Now()
 		var resp *http.Response
@@ -4606,6 +4709,7 @@ func (b *inferenceBroker) proxy(
 		candidateBody, readErr := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 		_ = resp.Body.Close()
 		if readErr != nil || len(candidateBody) > 16<<20 {
+			responseBodyUnreadable = true
 			return
 		}
 		responseBody = candidateBody
@@ -4633,6 +4737,7 @@ func (b *inferenceBroker) proxy(
 	}()
 	if requestCtx.Err() != nil {
 		session.mu.Lock()
+		settleChatPendingOnNonSuccessLocked(session, &pendingChatBytes, responseStatus, responseBody, responseBodyUnreadable, true)
 		session.callerCancels++
 		session.providerLatency += totalLatency
 		session.mu.Unlock()
@@ -4662,6 +4767,7 @@ func (b *inferenceBroker) proxy(
 			admissionCode(responseStatus, platformRejectionMessage(responseBody)) == "stale_session"
 		agentAttributedRejection := (trustedChatHandler == nil || preReservationReaderRejection) && !staleRefusal
 		session.mu.Lock()
+		settleChatPendingOnNonSuccessLocked(session, &pendingChatBytes, responseStatus, responseBody, responseBodyUnreadable, false)
 		session.usageUnavailable++
 		if agentAttributedRejection {
 			session.agentRequestRejections++
@@ -4715,6 +4821,7 @@ func (b *inferenceBroker) proxy(
 	// changed gateway contract mid-benchmark.
 	if platformDeniesGrant(grantDenialRoute, responseStatus) {
 		session.mu.Lock()
+		settleChatPendingOnNonSuccessLocked(session, &pendingChatBytes, responseStatus, responseBody, responseBodyUnreadable, false)
 		session.grantDenials++
 		session.providerLatency += totalLatency
 		declineCode := platformDeclineCode(responseBody)
@@ -4752,6 +4859,7 @@ func (b *inferenceBroker) proxy(
 	}
 	if responseStatus < 200 || responseStatus >= 300 || len(responseBody) == 0 {
 		session.mu.Lock()
+		settleChatPendingOnNonSuccessLocked(session, &pendingChatBytes, responseStatus, responseBody, responseBodyUnreadable, false)
 		// Only the authenticated Platform proxy may classify a response as
 		// miner-recoverable. Legacy gateways and in-process readers cannot spoof
 		// this opt-out from fail-closed infrastructure accounting.
@@ -4767,6 +4875,10 @@ func (b *inferenceBroker) proxy(
 	}
 	usageOK, promptTokens, completionTokens, reasoningTokens := completionUsage(responseBody)
 	session.mu.Lock()
+	if pendingChatBytes > 0 {
+		releaseChatPendingLocked(session, pendingChatBytes)
+		pendingChatBytes = 0
+	}
 	session.successes++
 	// The delay fingerprint is computed and booked in the same locked section
 	// that books the success, so the scorer's case-window deltas see the two

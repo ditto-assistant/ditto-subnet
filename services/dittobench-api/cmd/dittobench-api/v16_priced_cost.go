@@ -32,16 +32,115 @@ const v16PricedCostPostureEnv = "DITTOBENCH_V16_PRICED_COST_POSTURE"
 // not start in shadow).
 var v16PricedCostPosture = scoregates.ParsePricedCostPosture(os.Getenv(v16PricedCostPostureEnv))
 
+// v21CancelledInferencePricingFloor gates cancelled and in-flight chat and
+// embedding pricing bounds so frozen contracts (v2..v20) stay byte-identical
+// and never suffer a mid-bench rescore. Staged v21 inherits it automatically.
+const v21CancelledInferencePricingFloor = protocol.BenchVersionV21
+
+func usesCancelledInferencePricing(benchVersion int) bool {
+	return benchVersion >= v21CancelledInferencePricingFloor
+}
+
+func satAddUint64(a, b uint64) uint64 {
+	if a > ^uint64(0)-b {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
+// releaseChatPendingLocked removes a settled chat call's upper bound from the
+// in-flight total. The caller holds session.mu.
+func releaseChatPendingLocked(session *brokerSession, pending uint64) {
+	if pending > session.chatPendingBytes {
+		pending = session.chatPendingBytes
+	}
+	session.chatPendingBytes -= pending
+}
+
+// settleChatPendingOnNonSuccessLocked settles an in-flight chat call's pricing
+// upper bound when the call does not reach normal 2xx settlement (harness or
+// run-teardown cancellation, unreadable body, transport failure, or non-2xx
+// relay status). The caller holds session.mu.
+//
+// Mirrors decision_lane.go (PROTOCOL.md):
+//   - A readable relay response carrying valid provider usage (including a
+//     cancelled call whose response arrived just before cancel, or a metered
+//     non-2xx relay error) charges the exact prompt and completion tokens.
+//   - Otherwise, a call cancelled after dispatch or whose response body could
+//     not be read (including a 2xx cancelled without usage) keeps its
+//     request-size upper bound as prompt tokens.
+//   - Otherwise (a transport failure with no response, or a readable non-2xx
+//     error body without usage), nothing is charged.
+func settleChatPendingOnNonSuccessLocked(
+	session *brokerSession,
+	pending *uint64,
+	status int,
+	responseBody []byte,
+	unreadable bool,
+	cancelled bool,
+) {
+	bound := *pending
+	if bound == 0 {
+		return
+	}
+	releaseChatPendingLocked(session, bound)
+	*pending = 0
+	if !unreadable && len(responseBody) > 0 {
+		if usageOK, promptTokens, completionTokens, _ := completionUsage(responseBody); usageOK {
+			session.chatCancelledPromptTokens = satAddUint64(session.chatCancelledPromptTokens, promptTokens)
+			session.chatCancelledCompletionTokens = satAddUint64(session.chatCancelledCompletionTokens, completionTokens)
+			return
+		}
+		if status >= 200 && status < 300 {
+			session.chatCancelledPromptTokens = satAddUint64(session.chatCancelledPromptTokens, bound)
+		}
+		return
+	}
+	if unreadable || cancelled {
+		session.chatCancelledPromptTokens = satAddUint64(session.chatCancelledPromptTokens, bound)
+	}
+}
+
+// releaseEmbeddingPendingLocked removes a settled embedding call's upper bound
+// from the in-flight total. The caller holds session.mu.
+func releaseEmbeddingPendingLocked(session *brokerSession, pending uint64) {
+	if pending > session.embeddingPendingBytes {
+		pending = session.embeddingPendingBytes
+	}
+	session.embeddingPendingBytes -= pending
+}
+
+// settleEmbeddingPendingLocked settles a dispatched embedding call that did not
+// complete via normal 2xx settlement. The caller holds session.mu.
+func settleEmbeddingPendingLocked(session *brokerSession, pending *uint64, keepBound bool, usageTokens uint64) {
+	bound := *pending
+	if bound == 0 {
+		return
+	}
+	releaseEmbeddingPendingLocked(session, bound)
+	*pending = 0
+	if usageTokens > 0 {
+		session.embeddingCancelledTokens = satAddUint64(session.embeddingCancelledTokens, usageTokens)
+		return
+	}
+	if keepBound {
+		session.embeddingCancelledTokens = satAddUint64(session.embeddingCancelledTokens, bound)
+	}
+}
+
 // brokerPricedUsage is one session's whole-run inference totals.
 type brokerPricedUsage struct {
-	promptTokens         uint64
-	completionTokens     uint64
-	usageUnavailable     uint64
-	embeddingTokens      uint64
-	decisionCalls        uint64
-	decisionUsageMissing uint64
-	decisionInputTokens  uint64
-	decisionOutputTokens uint64
+	promptTokens                  uint64
+	completionTokens              uint64
+	chatCancelledPromptTokens     uint64
+	chatCancelledCompletionTokens uint64
+	chatPendingBytes              uint64
+	usageUnavailable              uint64
+	embeddingTokens               uint64
+	decisionCalls                 uint64
+	decisionUsageMissing          uint64
+	decisionInputTokens           uint64
+	decisionOutputTokens          uint64
 }
 
 // sessionPricedUsage reads a session's totals. ok is false when the session
@@ -59,15 +158,22 @@ func (b *inferenceBroker) sessionPricedUsage(id string) (brokerPricedUsage, bool
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	return brokerPricedUsage{
-		promptTokens:         session.promptTokens,
-		completionTokens:     session.completionTokens,
-		usageUnavailable:     session.usageUnavailable,
-		embeddingTokens:      session.embeddingTokens,
-		decisionCalls:        session.decisionCompleted,
-		decisionUsageMissing: session.decisionUsageMissing,
+		// Bench v21+: chat and embedding calls still in flight or cancelled /
+		// unreadable after dispatch are priced at their settled usage (if
+		// received) or their request-size upper bound, matching the decision
+		// lane. Below v21 the extra counters stay zero.
+		promptTokens:                  satAddUint64(session.promptTokens, satAddUint64(session.chatCancelledPromptTokens, session.chatPendingBytes)),
+		completionTokens:              satAddUint64(session.completionTokens, session.chatCancelledCompletionTokens),
+		chatCancelledPromptTokens:     session.chatCancelledPromptTokens,
+		chatCancelledCompletionTokens: session.chatCancelledCompletionTokens,
+		chatPendingBytes:              session.chatPendingBytes,
+		usageUnavailable:              session.usageUnavailable,
+		embeddingTokens:               satAddUint64(session.embeddingTokens, satAddUint64(session.embeddingCancelledTokens, session.embeddingPendingBytes)),
+		decisionCalls:                 session.decisionCompleted,
+		decisionUsageMissing:          session.decisionUsageMissing,
 		// A decision call still in flight is priced at its request-size
 		// upper bound until it settles (decision_lane.go).
-		decisionInputTokens:  session.decisionInputTokens + session.decisionPendingBytes,
+		decisionInputTokens:  satAddUint64(session.decisionInputTokens, session.decisionPendingBytes),
 		decisionOutputTokens: session.decisionOutputTokens,
 	}, true
 }
@@ -100,6 +206,16 @@ func (s *server) v16PricedCostFor(benchVersion int, posture scoregates.PricedCos
 		usage.ChatComplete = relayUsageComplete(*wholeRun)
 		usage.PromptTokens = wholeRun.PromptTokens
 		usage.CompletionTokens = wholeRun.CompletionTokens
+		if haveSession {
+			usage.PromptTokens = satAddUint64(
+				usage.PromptTokens,
+				satAddUint64(session.chatCancelledPromptTokens, session.chatPendingBytes),
+			)
+			usage.CompletionTokens = satAddUint64(
+				usage.CompletionTokens,
+				session.chatCancelledCompletionTokens,
+			)
+		}
 	case haveSession:
 		usage.Source = scoregates.PricedCostSourceBrokerSession
 		usage.ChatComplete = session.usageUnavailable == 0
